@@ -1,8 +1,25 @@
 import express from "express";
 import Staff from "../models/Staff.js";
 import { getStudentModel } from "../models/Student.js";
+import {
+  verifyStaffCredentials,
+  issueStaffSessionToken,
+} from "../services/staffAuthService.js";
 
 const router = express.Router();
+
+// Server-side staff verification (issues short-lived placement:read session token)
+router.post("/verify", (req, res) => {
+  const { staffName, password } = req.body || {};
+  if (!staffName || !password) {
+    return res.status(400).json({ verified: false, message: "Staff name and password are required." });
+  }
+  if (!verifyStaffCredentials(staffName, password)) {
+    return res.status(401).json({ verified: false, message: "Invalid credentials" });
+  }
+  const { token, expiresAt } = issueStaffSessionToken(staffName);
+  return res.json({ verified: true, staffName, token, expiresAt });
+});
 
 // Get all staff
 router.get("/", async (req, res) => {

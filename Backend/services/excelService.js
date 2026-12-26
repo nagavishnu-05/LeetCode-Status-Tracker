@@ -1,17 +1,34 @@
 import ExcelJS from "exceljs";
+import { getISTDateParts } from "../utils/dateUtils.js";
 
 /**
- * Utility to get Roman Year numerals based on batch year.
+ * Utility to get Roman Year numerals based on batch year (using IST date).
  */
-function getRomanYear(batchYear) {
-    const currentYear = new Date().getFullYear();
-    const currentMonth = new Date().getMonth();
-    const joinYear = parseInt(batchYear);
+export function getRomanYear(batchYear, referenceDate = new Date()) {
+    const ist = getISTDateParts(referenceDate);
+    const currentYear = ist.year;
+    const currentMonth = ist.monthIndex; // 0-11
+    const joinYear = parseInt(batchYear, 10);
     if (isNaN(joinYear)) return "";
     let studyYear = currentYear - joinYear;
     if (currentMonth >= 5) studyYear += 1;
     const numerals = ["", "I", "II", "III", "IV"];
     return numerals[Math.min(Math.max(studyYear, 1), 4)];
+}
+
+/**
+ * Safely computes the monthly delta from the highest available valid week
+ * relative to startTotal, regardless of array insertion order.
+ */
+export function calculateMonthlyDelta(student) {
+    const weeks = (student.weeklyPerformance || [])
+        .filter((w) => w && !w.statsUnavailable && w.solved && typeof w.solved.total === "number")
+        .sort((a, b) => a.weekNumber - b.weekNumber);
+
+    if (weeks.length === 0) return 0;
+    const latestTotal = weeks[weeks.length - 1].solved.total;
+    const delta = latestTotal - (student.startTotal || 0);
+    return Math.max(0, delta);
 }
 
 /**
@@ -67,11 +84,11 @@ export async function generateMonthlyExcel(reportData, className, batchYear, mon
             student.name.toUpperCase(),
             ...[1, 2, 3, 4, 5].map(week => {
                 const wk = student.weeklyPerformance?.find(w => w.weekNumber === week);
-                return wk ? wk.solved.total : "-";
+                if (!wk) return "-";
+                if (wk.statsUnavailable) return "N/A";
+                return wk.solved.total;
             }),
-            student.weeklyPerformance?.length > 0
-                ? student.weeklyPerformance[student.weeklyPerformance.length - 1].solved.total - (student.startTotal || 0)
-                : 0,
+            calculateMonthlyDelta(student),
             student.overallStatus || "Average"
         ];
 

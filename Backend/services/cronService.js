@@ -1,70 +1,68 @@
 import cron from "node-cron";
-import { runReportProcess, sendAllMonthlyReports, cleanupMonthlyDatabase } from "./reportService.js";
+import { runReportProcess, sendAllMonthlyReports } from "./reportService.js";
+import { getISTDateParts } from "../utils/dateUtils.js";
 
 /**
- * Initializes all cron jobs for the application.
+ * Initializes optional in-process node-cron jobs.
+ *
+ * Production policy:
+ * GitHub Actions (.github/workflows/monthly-reports.yml) is the PRIMARY scheduler
+ * because Render free-tier web services sleep after inactivity.
+ * In-process node-cron is disabled by default unless ENABLE_INTERNAL_CRON="true"
+ * to prevent redundant overlapping executions.
  */
 export function initCronJobs() {
-    // Cron Job 1: Run every day at 6:00 PM IST (Standard Report)
-    cron.schedule("00 18 * * *", async () => {
-        const now = new Date();
-        const istTime = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const enableInternalCron = process.env.ENABLE_INTERNAL_CRON === "true";
 
-        console.log(`\n${"=".repeat(60)}`);
-        console.log(`⏱️  CRON JOB TRIGGERED: Weekly/Daily Stats Collection`);
-        console.log(`🕐 Trigger Time (IST): ${istTime.toLocaleString()}`);
-        console.log(`📍 Day of Month: ${istTime.getDate()}`);
-        console.log(`${"=".repeat(60)}\n`);
+  if (!enableInternalCron) {
+    console.log(
+      "ℹ️  Internal node-cron scheduler is DISABLED (ENABLE_INTERNAL_CRON != 'true'). GitHub Actions is the primary scheduler."
+    );
+    return { active: false, reason: "disabled_by_config" };
+  }
 
-        try {
-            await runReportProcess();
-            console.log(`✅ Weekly/Daily stats collection completed successfully\n`);
-        } catch (error) {
-            console.error(`❌ Weekly/Daily stats collection failed:`, error);
-        }
-    }, {
-        timezone: "Asia/Kolkata"
-    });
+  // Optional Cron Job 1: Run every day at 6:00 PM IST (only executes on days 2, 4, 11, 18, 25)
+  cron.schedule(
+    "00 18 * * *",
+    async () => {
+      const ist = getISTDateParts();
+      console.log(`\n${"=".repeat(60)}`);
+      console.log(`⏱️  CRON JOB TRIGGERED: Weekly/Monthly Stats Check`);
+      console.log(`🕐 Trigger Time (IST): ${ist.day}/${ist.monthIndex + 1}/${ist.year} ${String(ist.hour).padStart(2, "0")}:${String(ist.minute).padStart(2, "0")}`);
+      console.log(`${"=".repeat(60)}\n`);
 
-    // Cron Job 2: Run on 2nd of every month at 6:10 PM IST (Monthly Summary Email)
-    cron.schedule("10 18 2 * *", async () => {
-        const now = new Date();
-        const istTime = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+      try {
+        const result = await runReportProcess(null, null, { triggerSource: "cron" });
+        console.log(`✅ Stats cron finished with status: ${result?.status || "unknown"}\n`);
+      } catch (error) {
+        console.error(`❌ Weekly/Daily stats collection failed:`, error.message);
+      }
+    },
+    { timezone: "Asia/Kolkata" }
+  );
 
-        console.log(`\n${"=".repeat(60)}`);
-        console.log(`📧  CRON JOB TRIGGERED: Monthly Summary Email Delivery`);
-        console.log(`🕐 Trigger Time (IST): ${istTime.toLocaleString()}`);
-        console.log(`${"=".repeat(60)}\n`);
+  // Optional Cron Job 2: Run on 2nd of every month at 6:30 PM IST (Monthly Summary Email)
+  cron.schedule(
+    "30 18 2 * *",
+    async () => {
+      const ist = getISTDateParts();
+      console.log(`\n${"=".repeat(60)}`);
+      console.log(`📧  CRON JOB TRIGGERED: Monthly Summary Email Delivery`);
+      console.log(`🕐 Trigger Time (IST): ${ist.day}/${ist.monthIndex + 1}/${ist.year} ${String(ist.hour).padStart(2, "0")}:${String(ist.minute).padStart(2, "0")}`);
+      console.log(`${"=".repeat(60)}\n`);
 
-        try {
-            await sendAllMonthlyReports();
-            console.log(`✅ Monthly summary email process completed successfully\n`);
-        } catch (error) {
-            console.error(`❌ Monthly summary email process failed:`, error);
-        }
-    }, {
-        timezone: "Asia/Kolkata"
-    });
+      try {
+        const result = await sendAllMonthlyReports(null, null, { triggerSource: "cron" });
+        console.log(`✅ Monthly email cron finished with status: ${result?.status || "unknown"}\n`);
+      } catch (error) {
+        console.error(`❌ Monthly summary email process failed:`, error.message);
+      }
+    },
+    { timezone: "Asia/Kolkata" }
+  );
 
-    // Cron Job 3: Run on 3rd of every month at 10:00 AM IST (Database Refresh/Cleanup)
-    cron.schedule("00 10 3 * *", async () => {
-        const now = new Date();
-        const istTime = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-
-        console.log(`\n${"=".repeat(60)}`);
-        console.log(`🧹  CRON JOB TRIGGERED: Monthly Database Refresh`);
-        console.log(`🕐 Trigger Time (IST): ${istTime.toLocaleString()}`);
-        console.log(`${"=".repeat(60)}\n`);
-
-        try {
-            await cleanupMonthlyDatabase();
-            console.log(`✅ Monthly database refresh completed successfully\n`);
-        } catch (error) {
-            console.error(`❌ Monthly database refresh failed:`, error);
-        }
-    }, {
-        timezone: "Asia/Kolkata"
-    });
-
-    console.log(`✅ Cron Job Status: ACTIVE (18:00 DAILY | 18:10 MONTHLY ON DAY 2 | 10:00 CLEANUP ON DAY 3)`);
+  console.log(
+    `✅ Internal Cron Status: ACTIVE (18:00 IST DAILY STATS CHECK | 18:30 IST DAY 2 EMAIL | AUTO-CLEANUP DISABLED)`
+  );
+  return { active: true };
 }

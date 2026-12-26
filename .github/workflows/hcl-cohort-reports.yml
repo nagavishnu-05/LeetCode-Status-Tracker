@@ -1,0 +1,79 @@
+name: HCL Daily LeetCode Report
+
+# Isolated from academic monthly-reports.yml.
+# Finalized schedule: Every day (including weekends) at 4:10 PM IST (10:40 AM UTC).
+# Target email delivery: within 4:15 PM IST.
+# Executes snapshot capture -> Excel comparison report -> automatic email to HCL_REPORT_RECIPIENT (bmk@vcet.ac.in).
+on:
+  schedule:
+    - cron: '40 10 * * *'
+
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: 'Tracking group slug'
+        required: true
+        default: 'hcl-2026'
+      emailOnlyRetry:
+        description: 'Retry email delivery only without re-fetching stats'
+        required: false
+        default: false
+        type: boolean
+      date:
+        description: 'Optional YYYY-MM-DD reporting date override'
+        required: false
+        default: ''
+
+jobs:
+  hcl-daily-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Warm Up Render Backend
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+        run: |
+          BASE_URL="${BACKEND_URL:-https://leetcode-status-tracker.onrender.com}"
+          for i in $(seq 1 6); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "000")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
+              exit 0
+            fi
+            sleep 15
+          done
+
+      - name: Run Daily HCL Capture, Report & Email Pipeline
+        env:
+          ADMIN_TRIGGER_SECRET: ${{ secrets.ADMIN_TRIGGER_SECRET }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          SLUG: ${{ github.event.inputs.slug || 'hcl-2026' }}
+          EMAIL_ONLY_RETRY: ${{ github.event.inputs.emailOnlyRetry || 'false' }}
+          REPORT_DATE: ${{ github.event.inputs.date }}
+        run: |
+          BASE_URL="${BACKEND_URL:-https://leetcode-status-tracker.onrender.com}"
+          ENDPOINT="$BASE_URL/api/groups/$SLUG/daily-run"
+
+          DATA=$(jq -n --argjson retry "$EMAIL_ONLY_RETRY" '{sendEmail: true, emailOnlyRetry: $retry}')
+          if [ -n "$REPORT_DATE" ]; then
+            DATA=$(echo "$DATA" | jq -c --arg d "$REPORT_DATE" '. + {periodKey: $d}')
+          fi
+
+          RESPONSE=$(curl -s -w "\n%{http_code}" \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -H "x-admin-secret: $ADMIN_TRIGGER_SECRET" \
+            -d "$DATA" \
+            --connect-timeout 15 \
+            --max-time 90 \
+            "$ENDPOINT")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n-1)
+          echo "HTTP $HTTP_CODE"
+          echo "$BODY"
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            exit 1
+          fi

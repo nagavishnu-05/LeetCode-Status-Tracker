@@ -1,6 +1,7 @@
 import express from "express";
 import { getMonthlyReportModel } from "../models/MonthlyReport.js";
 import { generateMonthlyReport } from "../services/reportService.js";
+import { getISTDateParts } from "../utils/dateUtils.js";
 
 const router = express.Router();
 
@@ -59,8 +60,7 @@ router.get("/:batchYear/:className", async (req, res) => {
         const MonthlyReport = getMonthlyReportModel(Number(batchYear));
 
         if (!month) {
-            const date = new Date();
-            month = date.toLocaleString('default', { month: 'long' }) + " " + date.getFullYear();
+            month = getISTDateParts().monthLabel;
         }
 
         const reports = await MonthlyReport.find({ className, month }).sort({ rollNo: 1 });

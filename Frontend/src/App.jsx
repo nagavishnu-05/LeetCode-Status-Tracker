@@ -1,11 +1,14 @@
 import { useState, useEffect } from "react";
 import { motion as Motion } from "framer-motion";
-import { Download, Calendar, Users, ShieldCheck, Trophy, FileText, X, LayoutGrid } from "lucide-react";
+import { Download, Calendar, Users, ShieldCheck, Trophy, FileText, X, LayoutGrid, Building2 } from "lucide-react";
 import * as XLSX from "xlsx";
 import api from "./api";
 import MonthlyReportModal from "./components/MonthlyReportModal";
 import StaffVerificationModal from "./components/StaffVerificationModal";
 import SnapshotWeekModal from "./components/SnapshotWeekModal";
+import PlacementReportModal from "./components/placement/PlacementReportModal";
+import PlacementRankingsModal from "./components/placement/PlacementRankingsModal";
+import PlacementDailyReportModal from "./components/placement/PlacementDailyReportModal";
 import Loader from "./components/Loader";
 import Toast from "./components/Toast";
 import AboutUsModal from "./components/AboutUsModal";
@@ -28,12 +31,40 @@ export default function App() {
   const [classOptions, setClassOptions] = useState([]);
   const [reportClassOptions, setReportClassOptions] = useState([]);
 
-  // Verification State
+  // Verification State (server-side short-lived session token kept in memory only)
   const [verificationOpen, setVerificationOpen] = useState(false);
   const [snapshotModalOpen, setSnapshotModalOpen] = useState(false);
   const [verificationError, setVerificationError] = useState("");
   const [isVerified, setIsVerified] = useState(false);
+  const [staffSessionToken, setStaffSessionToken] = useState("");
+  const [pendingAction, setPendingAction] = useState(null); // "academic-report" | "placement-report" | "placement-rankings" | "placement-monthly"
   const [aboutUsOpen, setAboutUsOpen] = useState(false);
+
+  // Unified Tracking Mode ("academic" | "placement")
+  const [trackingMode, setTrackingMode] = useState("academic");
+  const [placementCompanies, setPlacementCompanies] = useState([]);
+  const [selectedCompanySlug, setSelectedCompanySlug] = useState("");
+  const [placementReportOpen, setPlacementReportOpen] = useState(false);
+  const [placementRankingsOpen, setPlacementRankingsOpen] = useState(false);
+  const [placementMonthlyOpen, setPlacementMonthlyOpen] = useState(false);
+
+  // Load placement company options (public metadata only; no student data)
+  useEffect(() => {
+    let active = true;
+    api.get("/api/groups/catalog")
+      .then((res) => {
+        if (active && Array.isArray(res.data?.groups)) {
+          setPlacementCompanies(res.data.groups);
+        }
+      })
+      .catch(() => {
+        if (active) setPlacementCompanies([]);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const selectedCompany = placementCompanies.find((c) => c.slug === selectedCompanySlug);
+  const selectedCompanyLabel = selectedCompany?.company || selectedCompany?.name || "Placement";
 
 
   // Rankings fetch
@@ -230,26 +261,50 @@ export default function App() {
     }
   };
 
-  // Handle Verification
-  const handleVerification = (selectedVerifier, verifierPassword) => {
-    const passwords = {
-      "Mr. G. Vinoth Chakkaravarthy": "CSE0907",
-      "Mr. G. BalamuraliKrishnan": "CSE2264",
-      "Mrs. A. Benazir Begum": "CSE2482",
-      "Mrs. R. Pavithra": "CSE2478",
-    };
+  // Handle Server-Side Verification (reused for both Academic and Placement reports)
+  const handleVerification = async (selectedVerifier, verifierPassword) => {
+    try {
+      const res = await api.post("/staffs/verify", {
+        staffName: selectedVerifier,
+        password: verifierPassword,
+      });
+      if (res.data?.verified && res.data?.token) {
+        setStaffSessionToken(res.data.token);
+        setIsVerified(true);
+        setVerificationOpen(false);
+        setVerificationError("");
 
-    if (passwords[selectedVerifier] === verifierPassword) {
-      setVerificationOpen(false);
-      setVerificationError("");
-      setIsVerified(true);
-      // Automatically fetch stats after successful verification
-      if (reportBatchYear && reportClassName) {
-        fetchStudentStatsCore();
+        const actionToRun = pendingAction;
+        setPendingAction(null);
+
+        if (actionToRun === "placement-report") {
+          setPlacementReportOpen(true);
+        } else if (actionToRun === "placement-rankings") {
+          setPlacementRankingsOpen(true);
+        } else if (actionToRun === "placement-monthly") {
+          setPlacementMonthlyOpen(true);
+        } else if (reportBatchYear && reportClassName) {
+          fetchStudentStatsCore();
+        }
+      } else {
+        setVerificationError("Invalid credentials");
       }
-    } else {
-      setVerificationError("Invalid credentials");
+    } catch (err) {
+      setVerificationError(err.response?.data?.message || "Invalid credentials");
     }
+  };
+
+  const handlePlacementAction = (action) => {
+    if (!selectedCompanySlug) return;
+    if (!staffSessionToken) {
+      setPendingAction(action);
+      setVerificationError("");
+      setVerificationOpen(true);
+      return;
+    }
+    if (action === "placement-report") setPlacementReportOpen(true);
+    else if (action === "placement-rankings") setPlacementRankingsOpen(true);
+    else if (action === "placement-monthly") setPlacementMonthlyOpen(true);
   };
 
   const fetchStudentStatsCore = async () => {
@@ -457,11 +512,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-gray-50 to-white flex flex-col p-6">
-      <header className="w-full flex items-center justify-between mb-10">
+      <header className="w-full flex items-center justify-between mb-6">
         <img src="/vcet-logo.jpg" alt="VCET Logo" className="h-16 w-auto object-contain" />
-        <div className="text-center">
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900"> Velammal College of Engineering and Technology </h1>
-          <p className="text-lg font-medium text-gray-700"> Department of Computer Science & Engineering </p>
+        <div className="text-center px-2">
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900">
+            Velammal College of Engineering and Technology
+          </h1>
+          <p className="text-lg font-medium text-gray-700">
+            Department of Computer Science & Engineering
+          </p>
+          <p className="text-base sm:text-lg font-bold text-blue-700 tracking-tight mt-1">
+            LeetCode Status Tracker
+          </p>
         </div>
         <img src="/cse-logo.jpg" alt="CSE Logo" className="h-16 w-auto object-contain" />
       </header>
@@ -475,14 +537,15 @@ export default function App() {
           onClose={() => setToast((prev) => ({ ...prev, visible: false }))}
         />
       )}
-      <div className="flex-1 flex flex-col items-center justify-center py-10 gap-6">
+      <div className="flex-1 flex flex-col items-center justify-center py-6 gap-6">
         <Motion.div
-          initial={{ opacity: 0, scale: 0.95, y: 20 }}
+          layout
+          initial={{ opacity: 0, scale: 0.96, y: 16 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
-          transition={{ duration: 0.3, ease: "easeOut" }}
-          className="w-full max-w-xl bg-white border border-gray-100 rounded-3xl shadow-2xl p-8 sm:p-10 flex flex-col items-center justify-center"
+          transition={{ duration: 0.25, ease: "easeOut" }}
+          className="w-full max-w-xl bg-white border border-gray-100 rounded-3xl shadow-2xl p-6 sm:p-8 flex flex-col items-center justify-center"
         >
-          <div className="flex items-center gap-4 mb-8">
+          <div className="flex items-center gap-4 mb-6">
             <div className="bg-black p-1.5 rounded-2xl">
               <img
                 src="/leetcode-logo.png"
@@ -490,102 +553,209 @@ export default function App() {
                 className="w-10 h-10 object-contain"
               />
             </div>
-            <h2 className="text-3xl font-extrabold text-gray-900 tracking-tight"> LeetCode Stats Report </h2>
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight">
+              LeetCode Stats Report
+            </h2>
           </div>
 
-          <form className="space-y-6 w-full flex flex-col items-center">
-            <div className="w-full relative group">
-              <label className="flex items-center text-sm font-bold text-gray-700 mb-2 ml-1">
-                <Calendar size={16} className="mr-2 text-blue-500" />
-                Batch Year
-              </label>
-              <select
-                className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-4 text-sm font-semibold text-gray-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all cursor-pointer"
-                value={reportBatchYear}
-                onChange={(e) => setReportBatchYear(e.target.value)}
-              >
-                <option value="">Select Batch Year</option>
-                {[...distinctBatchYears]
-                  .filter(Boolean)
-                  .sort((a, b) => a - b)
-                  .map((yr) => (
-                    <option key={yr} value={yr}>{yr}</option>
-                  ))}
-              </select>
-              <div className="absolute right-4 bottom-4 pointer-events-none text-gray-400">
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                </svg>
-              </div>
-            </div>
-
-            <div className="w-full relative group">
-              <label className="flex items-center text-sm font-bold text-gray-700 mb-2 ml-1">
-                <Users size={16} className="mr-2 text-purple-500" />
-                Section
-              </label>
-              <select
-                className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-4 text-sm font-semibold text-gray-900 focus:border-purple-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-purple-500/10 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                value={reportClassName}
-                onChange={(e) => setReportClassName(e.target.value)}
-                disabled={!reportBatchYear}
-              >
-                <option value="">Select Section</option>
-                {reportClassOptions.map((cls) => (
-                  <option key={cls} value={cls}>{cls}</option>
-                ))}
-              </select>
-              <div className="absolute right-4 bottom-4 pointer-events-none text-gray-400">
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                </svg>
-              </div>
-            </div>
-
-            <Motion.button
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
+          {/* Sliding Segmented Control: Academic | Placement */}
+          <div
+            role="tablist"
+            aria-label="Tracking Mode"
+            className="relative grid grid-cols-2 w-full bg-gray-100 p-1 rounded-2xl mb-6"
+          >
+            <Motion.div
+              layout
+              transition={{ type: "spring", stiffness: 450, damping: 35 }}
+              className="absolute top-1 bottom-1 w-[calc(50%-4px)] bg-white rounded-xl shadow-sm"
+              style={{ left: trackingMode === "academic" ? "4px" : "calc(50%)" }}
+            />
+            <button
               type="button"
-              disabled={loading}
-              onClick={fetchStudentStats}
-              className="w-full flex items-center justify-center gap-3 rounded-2xl bg-gray-900 text-white py-4 font-bold shadow-xl shadow-gray-900/20 disabled:opacity-50 transition-all duration-300 active:scale-95"
+              role="tab"
+              aria-selected={trackingMode === "academic"}
+              onClick={() => setTrackingMode("academic")}
+              className={`relative z-10 py-2.5 text-sm font-extrabold rounded-xl transition-colors ${
+                trackingMode === "academic" ? "text-gray-900" : "text-gray-500 hover:text-gray-700"
+              }`}
             >
-              {loading ? (
-                <div className="flex items-center justify-center space-x-2">
-                  <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                  <span>Generating...</span>
+              Academic
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={trackingMode === "placement"}
+              onClick={() => setTrackingMode("placement")}
+              className={`relative z-10 py-2.5 text-sm font-extrabold rounded-xl transition-colors ${
+                trackingMode === "placement" ? "text-gray-900" : "text-gray-500 hover:text-gray-700"
+              }`}
+            >
+              Placement
+            </button>
+          </div>
+
+          <form className="space-y-5 w-full flex flex-col items-center">
+            {trackingMode === "academic" ? (
+              <>
+                <div className="w-full relative group">
+                  <label className="flex items-center text-sm font-bold text-gray-700 mb-2 ml-1">
+                    <Calendar size={16} className="mr-2 text-blue-500" />
+                    Batch Year
+                  </label>
+                  <select
+                    className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-4 text-sm font-semibold text-gray-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all cursor-pointer"
+                    value={reportBatchYear}
+                    onChange={(e) => setReportBatchYear(e.target.value)}
+                  >
+                    <option value="">Select Batch Year</option>
+                    {[...distinctBatchYears]
+                      .filter(Boolean)
+                      .sort((a, b) => a - b)
+                      .map((yr) => (
+                        <option key={yr} value={yr}>{yr}</option>
+                      ))}
+                  </select>
+                  <div className="absolute right-4 bottom-4 pointer-events-none text-gray-400">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </div>
                 </div>
-              ) : (
-                <>
+
+                <div className="w-full relative group">
+                  <label className="flex items-center text-sm font-bold text-gray-700 mb-2 ml-1">
+                    <Users size={16} className="mr-2 text-purple-500" />
+                    Section
+                  </label>
+                  <select
+                    className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-4 text-sm font-semibold text-gray-900 focus:border-purple-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-purple-500/10 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    value={reportClassName}
+                    onChange={(e) => setReportClassName(e.target.value)}
+                    disabled={!reportBatchYear}
+                  >
+                    <option value="">Select Section</option>
+                    {reportClassOptions.map((cls) => (
+                      <option key={cls} value={cls}>{cls}</option>
+                    ))}
+                  </select>
+                  <div className="absolute right-4 bottom-4 pointer-events-none text-gray-400">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </div>
+                </div>
+
+                <Motion.button
+                  whileHover={{ scale: 1.02 }}
+                  whileTap={{ scale: 0.98 }}
+                  type="button"
+                  disabled={loading}
+                  onClick={fetchStudentStats}
+                  className="w-full flex items-center justify-center gap-3 rounded-2xl bg-gray-900 text-white py-4 font-bold shadow-xl shadow-gray-900/20 disabled:opacity-50 transition-all duration-300 active:scale-95"
+                >
+                  {loading ? (
+                    <div className="flex items-center justify-center space-x-2">
+                      <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                      <span>Generating...</span>
+                    </div>
+                  ) : (
+                    <>
+                      <FileText size={20} />
+                      <span>Generate Report</span>
+                    </>
+                  )}
+                </Motion.button>
+
+                <div className="grid grid-cols-2 gap-4 w-full">
+                  <Motion.button
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                    type="button"
+                    onClick={() => setRoundsOpen(true)}
+                    className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 text-white py-4 text-sm font-bold hover:bg-blue-700 shadow-lg shadow-blue-600/20 transition-all duration-300 active:scale-95"
+                  >
+                    <Trophy size={18} />
+                    <span>View Rankings</span>
+                  </Motion.button>
+
+                  <Motion.button
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
+                    type="button"
+                    onClick={() => setMonthlyReportOpen(true)}
+                    className="flex items-center justify-center gap-2 rounded-2xl bg-purple-600 text-white py-4 text-sm font-bold hover:bg-purple-700 shadow-lg shadow-purple-600/20 transition-all duration-300 active:scale-95"
+                  >
+                    <Calendar size={18} />
+                    <span>Monthly Report</span>
+                  </Motion.button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="w-full relative group">
+                  <label className="flex items-center text-sm font-bold text-gray-700 mb-2 ml-1">
+                    <Building2 size={16} className="mr-2 text-blue-500" />
+                    Company
+                  </label>
+                  <select
+                    className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-4 text-sm font-semibold text-gray-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all cursor-pointer"
+                    value={selectedCompanySlug}
+                    onChange={(e) => setSelectedCompanySlug(e.target.value)}
+                    aria-label="Select Company"
+                  >
+                    <option value="">Select Company</option>
+                    {placementCompanies.map((c) => (
+                      <option key={c.slug} value={c.slug}>
+                        {c.company}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="absolute right-4 bottom-4 pointer-events-none text-gray-400">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </div>
+                </div>
+
+                <Motion.button
+                  whileHover={{ scale: selectedCompanySlug ? 1.02 : 1 }}
+                  whileTap={{ scale: selectedCompanySlug ? 0.98 : 1 }}
+                  type="button"
+                  disabled={!selectedCompanySlug}
+                  onClick={() => handlePlacementAction("placement-report")}
+                  className="w-full flex items-center justify-center gap-3 rounded-2xl bg-gray-900 text-white py-4 font-bold shadow-xl shadow-gray-900/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-300 active:scale-95"
+                >
                   <FileText size={20} />
                   <span>Generate Report</span>
-                </>
-              )}
-            </Motion.button>
+                </Motion.button>
 
-            <div className="grid grid-cols-2 gap-4 w-full">
-              <Motion.button
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                onClick={() => setRoundsOpen(true)}
-                className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 text-white py-4 text-sm font-bold hover:bg-blue-700 shadow-lg shadow-blue-600/20 transition-all duration-300 active:scale-95"
-              >
-                <Trophy size={18} />
-                <span>View Rankings</span>
-              </Motion.button>
+                <div className="grid grid-cols-2 gap-4 w-full">
+                  <Motion.button
+                    whileHover={{ scale: selectedCompanySlug ? 1.02 : 1 }}
+                    whileTap={{ scale: selectedCompanySlug ? 0.98 : 1 }}
+                    type="button"
+                    disabled={!selectedCompanySlug}
+                    onClick={() => handlePlacementAction("placement-rankings")}
+                    className="flex items-center justify-center gap-2 rounded-2xl bg-blue-600 text-white py-4 text-sm font-bold hover:bg-blue-700 shadow-lg shadow-blue-600/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-300 active:scale-95"
+                  >
+                    <Trophy size={18} />
+                    <span>View Rankings</span>
+                  </Motion.button>
 
-              <Motion.button
-                whileHover={{ scale: 1.02 }}
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                onClick={() => setMonthlyReportOpen(true)}
-                className="flex items-center justify-center gap-2 rounded-2xl bg-purple-600 text-white py-4 text-sm font-bold hover:bg-purple-700 shadow-lg shadow-purple-600/20 transition-all duration-300 active:scale-95"
-              >
-                <Calendar size={18} />
-                <span>Monthly Report</span>
-              </Motion.button>
-            </div>
+                  <Motion.button
+                    whileHover={{ scale: selectedCompanySlug ? 1.02 : 1 }}
+                    whileTap={{ scale: selectedCompanySlug ? 0.98 : 1 }}
+                    type="button"
+                    disabled={!selectedCompanySlug}
+                    onClick={() => handlePlacementAction("placement-monthly")}
+                    className="flex items-center justify-center gap-2 rounded-2xl bg-purple-600 text-white py-4 text-sm font-bold hover:bg-purple-700 shadow-lg shadow-purple-600/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-300 active:scale-95"
+                  >
+                    <Calendar size={18} />
+                    <span>Daily Report</span>
+                  </Motion.button>
+                </div>
+              </>
+            )}
           </form>
         </Motion.div>
 
@@ -896,6 +1066,53 @@ export default function App() {
       <AboutUsModal
         isOpen={aboutUsOpen}
         onClose={() => setAboutUsOpen(false)}
+      />
+
+      <PlacementReportModal
+        isOpen={placementReportOpen}
+        onClose={() => setPlacementReportOpen(false)}
+        groupSlug={selectedCompanySlug}
+        companyLabel={selectedCompanyLabel}
+        staffToken={staffSessionToken}
+        onAuthExpired={() => {
+          setStaffSessionToken("");
+          setIsVerified(false);
+          setPlacementReportOpen(false);
+          setPendingAction("placement-report");
+          setVerificationOpen(true);
+        }}
+        onNotify={(message, type) => setToast({ message, type, visible: true })}
+      />
+
+      <PlacementRankingsModal
+        isOpen={placementRankingsOpen}
+        onClose={() => setPlacementRankingsOpen(false)}
+        groupSlug={selectedCompanySlug}
+        companyLabel={selectedCompanyLabel}
+        staffToken={staffSessionToken}
+        onAuthExpired={() => {
+          setStaffSessionToken("");
+          setIsVerified(false);
+          setPlacementRankingsOpen(false);
+          setPendingAction("placement-rankings");
+          setVerificationOpen(true);
+        }}
+      />
+
+      <PlacementDailyReportModal
+        isOpen={placementMonthlyOpen}
+        onClose={() => setPlacementMonthlyOpen(false)}
+        groupSlug={selectedCompanySlug}
+        companyLabel={selectedCompanyLabel}
+        staffToken={staffSessionToken}
+        onAuthExpired={() => {
+          setStaffSessionToken("");
+          setIsVerified(false);
+          setPlacementMonthlyOpen(false);
+          setPendingAction("placement-monthly");
+          setVerificationOpen(true);
+        }}
+        onNotify={(message, type) => setToast({ message, type, visible: true })}
       />
     </div>
   );

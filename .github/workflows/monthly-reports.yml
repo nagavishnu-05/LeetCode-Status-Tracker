@@ -2,82 +2,148 @@ name: Monthly Report Generation
 
 on:
   schedule:
-    # Run at 6:00 PM IST (12:30 PM UTC) on scheduled days
-    # 4th of every month
-    - cron: '30 12 4 * *'
-    # 11th of every month
-    - cron: '30 12 11 * *'
-    # 18th of every month
-    - cron: '30 12 18 * *'
-    # 25th of every month
-    - cron: '30 12 25 * *'
-    # 2nd of every month
-    - cron: '30 12 2 * *'
-  
-  # Allow manual trigger for testing or recovery
+    # Weekly/Monthly Stats Collection — 6:00 PM IST (12:30 PM UTC)
+    - cron: '30 12 4 * *'   # Week 1 (4th)
+    - cron: '30 12 11 * *'  # Week 2 (11th)
+    - cron: '30 12 18 * *'  # Week 3 (18th)
+    - cron: '30 12 25 * *'  # Week 4 (25th)
+    - cron: '30 12 2 * *'   # Week 5 (2nd) — closes previous month
+
+    # Monthly Email Delivery — 7:00 PM IST (1:30 PM UTC) on 2nd
+    # Runs 60 minutes after Week 5 stats collection to avoid race conditions
+    - cron: '30 13 2 * *'
+
+  # Allow manual trigger for recovery or controlled testing
   workflow_dispatch:
     inputs:
+      type:
+        description: 'Job type to trigger (stats or email)'
+        required: true
+        default: 'stats'
+        type: choice
+        options:
+          - stats
+          - email
       dayOverride:
-        description: 'Day to override (4, 11, 18, 25, or 2)'
+        description: 'Optional day to override (4, 11, 18, 25, or 2)'
         required: false
         default: ''
       weekNumber:
-        description: 'Week Number to override (1, 2, 3, 4, or 5)'
+        description: 'Optional week number to override (1, 2, 3, 4, or 5)'
         required: false
         default: ''
+      month:
+        description: 'Optional month override (e.g. "November 2026")'
+        required: false
+        default: ''
+      force:
+        description: 'Force resend emails even if already delivered'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   trigger-report:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 5
+
     steps:
-      - name: Trigger Monthly Report
+      - name: Determine Job Type
+        id: meta
         run: |
-          echo "Triggering monthly report generation..."
-          
-          # Prepare data payload
-          DAY_OVERRIDE="${{ github.event.inputs.dayOverride }}"
-          WEEK_OVERRIDE="${{ github.event.inputs.weekNumber }}"
-          
-          DATA="{}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            JOB_TYPE="${{ github.event.inputs.type }}"
+          elif [ "${{ github.event.schedule }}" = "30 13 2 * *" ]; then
+            JOB_TYPE="email"
+          else
+            JOB_TYPE="stats"
+          fi
+          echo "job_type=$JOB_TYPE" >> "$GITHUB_OUTPUT"
+          echo "Resolved job type: $JOB_TYPE"
+
+      - name: Warm Up Render Backend
+        run: |
+          BASE_URL="${{ secrets.BACKEND_URL || 'https://leetcode-status-tracker.onrender.com' }}"
+          echo "Pinging $BASE_URL/health to handle cold start..."
+          for i in $(seq 1 6); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "000")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
+              echo "Backend is awake and healthy."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Warning: Health check did not return 2xx after warmup retries; proceeding to trigger anyway."
+
+      - name: Trigger Automation Job
+        env:
+          ADMIN_TRIGGER_SECRET: ${{ secrets.ADMIN_TRIGGER_SECRET }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          JOB_TYPE: ${{ steps.meta.outputs.job_type }}
+          DAY_OVERRIDE: ${{ github.event.inputs.dayOverride }}
+          WEEK_OVERRIDE: ${{ github.event.inputs.weekNumber }}
+          MONTH_OVERRIDE: ${{ github.event.inputs.month }}
+          FORCE_RUN: ${{ github.event.inputs.force }}
+        run: |
+          BASE_URL="${BACKEND_URL:-https://leetcode-status-tracker.onrender.com}"
+
+          DATA=$(jq -n \
+            --arg type "$JOB_TYPE" \
+            --arg source "github_actions" \
+            '{type: $type, triggerSource: $source}')
+
           if [ -n "$DAY_OVERRIDE" ]; then
-            DATA=$(echo $DATA | jq -c ". + {dayOverride: ($DAY_OVERRIDE | tonumber)}")
+            DATA=$(echo "$DATA" | jq -c --argjson day "$DAY_OVERRIDE" '. + {dayOverride: $day}')
           fi
           if [ -n "$WEEK_OVERRIDE" ]; then
-            DATA=$(echo $DATA | jq -c ". + {weekNumber: ($WEEK_OVERRIDE | tonumber)}")
+            DATA=$(echo "$DATA" | jq -c --argjson wk "$WEEK_OVERRIDE" '. + {weekNumber: $wk}')
           fi
-          
+          if [ -n "$MONTH_OVERRIDE" ]; then
+            DATA=$(echo "$DATA" | jq -c --arg m "$MONTH_OVERRIDE" '. + {month: $m}')
+          fi
+          if [ "$FORCE_RUN" = "true" ]; then
+            DATA=$(echo "$DATA" | jq -c '. + {force: true}')
+          fi
+
+          echo "Triggering $BASE_URL/api/admin/trigger-report"
           echo "Payload: $DATA"
-          
-          # Trigger request with retries and timeout
+
+          AUTH_HEADER=()
+          if [ -n "$ADMIN_TRIGGER_SECRET" ]; then
+            AUTH_HEADER=(-H "x-admin-secret: $ADMIN_TRIGGER_SECRET")
+          fi
+
           RESPONSE=$(curl -s -w "\n%{http_code}" \
             -X POST \
             -H "Content-Type: application/json" \
+            "${AUTH_HEADER[@]}" \
             -d "$DATA" \
-            --connect-timeout 10 \
-            --max-time 30 \
+            --connect-timeout 15 \
+            --max-time 60 \
             --retry 3 \
-            --retry-delay 5 \
-            https://leetcode-status-tracker.onrender.com/api/admin/trigger-report)
-          
+            --retry-delay 10 \
+            --retry-connrefused \
+            "$BASE_URL/api/admin/trigger-report")
+
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | head -n-1)
-          
+
           echo "HTTP Status: $HTTP_CODE"
           echo "Response: $BODY"
-          
+
           if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-            echo "✅ Report generation triggered successfully"
+            echo "Automation job ($JOB_TYPE) triggered successfully."
           else
-            echo "❌ Failed to trigger report generation"
+            echo "Failed to trigger automation job ($JOB_TYPE)."
             exit 1
           fi
-      
-      - name: Report Status
+
+      - name: Report Workflow Status
         if: always()
         run: |
-          if [ $? -eq 0 ]; then
-            echo "📊 Monthly report workflow completed successfully"
+          if [ "${{ job.status }}" = "success" ]; then
+            echo "Monthly report workflow completed successfully."
           else
-            echo "⚠️ Monthly report workflow encountered errors"
+            echo "Monthly report workflow finished with status: ${{ job.status }}"
           fi

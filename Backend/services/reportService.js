@@ -1,422 +1,895 @@
+import mongoose from "mongoose";
+import fetch from "node-fetch";
 import { monthlyDB } from "../config/db.js";
 import { getMonthlyReportModel } from "../models/MonthlyReport.js";
-import fetch from "node-fetch";
+import { getStudentModel } from "../models/Student.js";
+import { getAutomationRunModel, getEmailDeliveryModel } from "../models/AutomationLog.js";
 import { generateMonthlyExcel } from "./excelService.js";
-import { sendMonthlyReportEmail } from "./emailService.js";
+import { sendMonthlyReportEmail, parseRecipients, resolveEmailProvider } from "./emailService.js";
+import { acquireJobLock, releaseJobLock, isJobLocked } from "./lockService.js";
+import {
+  getISTDateParts,
+  getPreviousMonthInfo,
+  getWeekNumberForDay,
+  getReportMonthForWeek,
+  detectMissedSchedules,
+} from "../utils/dateUtils.js";
 
-// Helper to extract username
-function extractUsername(input) {
-    if (!input) return "";
-    if (input.includes("leetcode.com")) {
-        input = input.endsWith("/") ? input.slice(0, -1) : input;
-        return input.split("/").pop();
+// In-process lock to prevent overlapping executions (e.g. node-cron + GitHub Actions race)
+const activeJobs = new Set();
+
+export function getActiveJobs() {
+  return Array.from(activeJobs);
+}
+
+/**
+ * Helper to extract LeetCode username from a URL or plain username string.
+ */
+export function extractUsername(input) {
+  if (!input || typeof input !== "string") return "";
+  const trimmed = input.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("leetcode.com")) {
+    const clean = trimmed.split("?")[0].replace(/\/+$/, "");
+    return clean.split("/").pop() || "";
+  }
+  return trimmed;
+}
+
+/**
+ * Fetches LeetCode stats for a username with bounded retries and exponential backoff.
+ * Returns { ok: true, stats } or { ok: false, error }.
+ */
+export async function fetchLeetCodeStats(
+  leetcodeLink,
+  { fetchImpl = fetch, maxRetries = 3, timeoutMs = 8000, baseDelayMs = 800 } = {}
+) {
+  const username = extractUsername(leetcodeLink);
+  if (!username) {
+    return { ok: false, error: "Missing or invalid LeetCode username" };
+  }
+
+  let lastError = "Unknown error";
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      const apiRes = await fetchImpl(`https://leetcode-stats-api.vercel.app/${encodeURIComponent(username)}`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      if (!apiRes.ok) {
+        lastError = `HTTP ${apiRes.status}`;
+        if (attempt < maxRetries && (apiRes.status === 429 || apiRes.status >= 500)) {
+          await new Promise((resolve) => setTimeout(resolve, baseDelayMs * attempt));
+          continue;
+        }
+        return { ok: false, error: lastError };
+      }
+
+      const data = await apiRes.json();
+      if (data && (data.status === "success" || data.totalSolved !== undefined)) {
+        return {
+          ok: true,
+          stats: {
+            easy: data.easySolved ?? 0,
+            medium: data.mediumSolved ?? 0,
+            hard: data.hardSolved ?? 0,
+            total: data.totalSolved ?? 0,
+          },
+        };
+      }
+
+      lastError = data?.message || "Invalid API payload";
+      if (attempt < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, baseDelayMs * attempt));
+      }
+    } catch (err) {
+      lastError = err.message || "Request failed";
+      if (attempt < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, baseDelayMs * attempt));
+      }
     }
-    return input;
+  }
+
+  return { ok: false, error: lastError };
+}
+
+/**
+ * Classifies monthly solved count according to existing academic thresholds.
+ */
+export function classifyMonthlyStatus(totalMonthlySolved) {
+  if (totalMonthlySolved >= 17) return "Consistent";
+  if (totalMonthlySolved <= 10) return "Low";
+  return "Average";
+}
+
+/**
+ * Builds an idempotent bulkWrite operation for a student's weekly snapshot.
+ * Never duplicates Week 1 documents and never overwrites valid stats with zeros on API failure.
+ */
+export function buildWeeklyUpsertOperation({
+  student,
+  batchYear,
+  month,
+  weekNumber,
+  statsResult,
+  existingReport,
+  baselineTotal = 0,
+  now = new Date(),
+}) {
+  const wkNum = Number(weekNumber);
+  const existingWeekIndex = existingReport?.weeklyPerformance
+    ? existingReport.weeklyPerformance.findIndex((w) => w.weekNumber === wkNum)
+    : -1;
+
+  // If API fetch failed and we already have a valid snapshot for this week, preserve it!
+  if (!statsResult.ok && existingWeekIndex !== -1) {
+    const existingWeek = existingReport.weeklyPerformance[existingWeekIndex];
+    if (!existingWeek.statsUnavailable) {
+      return { skipped: true, reason: "preserved_existing_valid_stats" };
+    }
+  }
+
+  const weekEntry = statsResult.ok
+    ? {
+        weekNumber: wkNum,
+        date: now,
+        solved: statsResult.stats,
+        statsUnavailable: false,
+        performanceCategory: "Average",
+      }
+    : {
+        weekNumber: wkNum,
+        date: now,
+        solved: { easy: 0, medium: 0, hard: 0, total: 0 },
+        statsUnavailable: true,
+        performanceCategory: "Average",
+      };
+
+  const baseDoc = {
+    rollNo: student.rollNo,
+    registerNo: student.registerNo,
+    name: student.name,
+    leetcodeLink: student.leetcodeLink || null,
+    className: student.className,
+    batchYear: Number(batchYear),
+    month,
+    reportDate: now,
+    startTotal: wkNum === 1 ? baselineTotal : statsResult.ok ? statsResult.stats.total : baselineTotal,
+  };
+
+  let update;
+  if (!existingReport) {
+    update = {
+      $setOnInsert: baseDoc,
+      $push: { weeklyPerformance: weekEntry },
+    };
+  } else if (existingWeekIndex !== -1) {
+    update = {
+      $set: {
+        [`weeklyPerformance.${existingWeekIndex}`]: weekEntry,
+        reportDate: now,
+      },
+    };
+  } else {
+    update = {
+      $set: { reportDate: now },
+      $push: { weeklyPerformance: weekEntry },
+    };
+  }
+
+  // Compute overallStatus on Week 5 ONLY when we have valid stats
+  if (wkNum === 5 && statsResult.ok) {
+    const effectiveStart = existingReport ? existingReport.startTotal || 0 : baseDoc.startTotal;
+    const totalMonthlySolved = statsResult.stats.total - effectiveStart;
+    update.$set = {
+      ...update.$set,
+      overallStatus: classifyMonthlyStatus(totalMonthlySolved),
+    };
+  }
+
+  return {
+    skipped: false,
+    operation: {
+      updateOne: {
+        filter: { rollNo: student.rollNo, month },
+        update,
+        upsert: true,
+      },
+    },
+  };
+}
+
+/**
+ * Discovers active batch collections from main VCET DB first, falling back to Monthly DB.
+ * Prevents empty Monthly DB collections from halting scheduled report generation.
+ */
+async function discoverActiveBatches() {
+  const batchMap = new Map();
+
+  // Primary source: Main VCET database collections (source of truth for current roster)
+  if (mongoose.connection?.readyState === 1 && mongoose.connection.db) {
+    const mainCollections = await mongoose.connection.db.listCollections().toArray();
+    for (const col of mainCollections) {
+      if (/^\d{4}-\d{4}$/.test(col.name)) {
+        const count = await mongoose.connection.db.collection(col.name).countDocuments();
+        if (count > 0) {
+          batchMap.set(col.name, { name: col.name, startYear: parseInt(col.name.split("-")[0], 10) });
+        }
+      }
+    }
+  }
+
+  // Fallback/supplement: Monthly DB collections
+  if (monthlyDB?.readyState === 1 && monthlyDB.db) {
+    const monthlyCollections = await monthlyDB.db.listCollections().toArray();
+    for (const col of monthlyCollections) {
+      if (/^\d{4}-\d{4}$/.test(col.name) && !batchMap.has(col.name)) {
+        const count = await monthlyDB.db.collection(col.name).countDocuments();
+        if (count > 0) {
+          batchMap.set(col.name, { name: col.name, startYear: parseInt(col.name.split("-")[0], 10) });
+        }
+      }
+    }
+  }
+
+  return Array.from(batchMap.values()).sort((a, b) => a.startYear - b.startYear);
+}
+
+/**
+ * Resolves the authoritative student roster for a batch/class.
+ * Main VCET DB is queried first so newly added students are always included.
+ */
+async function getAuthoritativeStudents(batchYear, className, MonthlyReport) {
+  let students = [];
+
+  if (mongoose.connection?.readyState === 1) {
+    const MainStudent = getStudentModel(Number(batchYear));
+    students = await MainStudent.find({ className }).sort({ rollNo: 1 }).lean();
+  }
+
+  if (students.length === 0) {
+    const allDocs = await MonthlyReport.find({ className }).sort({ reportDate: -1 }).lean();
+    const uniqueMap = new Map();
+    for (const d of allDocs) {
+      if (!uniqueMap.has(d.rollNo)) uniqueMap.set(d.rollNo, d);
+    }
+    students = Array.from(uniqueMap.values());
+  }
+
+  return students;
+}
+
+/**
+ * Safely creates a persistent AutomationRun record without failing the job if logging errors.
+ */
+async function startRunLog({ jobType, triggerSource, targetMonth, weekNumber }) {
+  try {
+    if (monthlyDB?.readyState !== 1) return null;
+    const AutomationRun = getAutomationRunModel();
+    return await AutomationRun.create({
+      jobType,
+      triggerSource,
+      targetMonth: targetMonth || null,
+      weekNumber: weekNumber ? Number(weekNumber) : null,
+      status: "running",
+      startedAt: new Date(),
+    });
+  } catch (err) {
+    console.warn(`⚠️ Could not create automation run log: ${err.message}`);
+    return null;
+  }
+}
+
+async function finishRunLog(runLog, { status, summary = {}, errorMessage = null }) {
+  if (!runLog) return;
+  try {
+    const finishedAt = new Date();
+    runLog.status = status;
+    runLog.finishedAt = finishedAt;
+    runLog.durationMs = finishedAt.getTime() - new Date(runLog.startedAt).getTime();
+    runLog.summary = summary;
+    runLog.errorMessage = errorMessage;
+    await runLog.save();
+  } catch (err) {
+    console.warn(`⚠️ Could not update automation run log: ${err.message}`);
+  }
 }
 
 /**
  * Core function for generating/updating monthly report records for a specific class.
  */
 export async function generateMonthlyReport(batchYear, className, month, weekNumber) {
-    try {
-        const MonthlyReport = getMonthlyReportModel(Number(batchYear));
+  const MonthlyReport = getMonthlyReportModel(Number(batchYear));
+  const students = await getAuthoritativeStudents(batchYear, className, MonthlyReport);
 
-        // 1. Try to find students in Monthly DB
-        let students = await MonthlyReport.find({ className, month: { $exists: false } });
+  if (students.length === 0) {
+    console.log(`⚠️ No students found for Batch ${batchYear} Class ${className} in either DB.`);
+    return { success: true, count: 0, updated: 0, failedStudents: 0, preserved: 0 };
+  }
 
-        // 2. Fallback: Find students from any month in history
-        if (students.length === 0) {
-            const allDocs = await MonthlyReport.find({ className }).sort({ reportDate: -1 });
-            const uniqueMap = new Map();
-            allDocs.forEach(d => {
-                if (!uniqueMap.has(d.rollNo)) uniqueMap.set(d.rollNo, d);
-            });
-            students = Array.from(uniqueMap.values());
+  const batchSize = 8;
+  let updated = 0;
+  let failedStudents = 0;
+  let preserved = 0;
+  const wkNum = Number(weekNumber);
+
+  for (let i = 0; i < students.length; i += batchSize) {
+    const batch = students.slice(i, i + batchSize);
+    const ops = [];
+
+    console.log(`   - [${className}] Processing students ${i + 1} to ${Math.min(i + batchSize, students.length)} of ${students.length}...`);
+
+    await Promise.all(
+      batch.map(async (student) => {
+        const statsResult = student.leetcodeLink
+          ? await fetchLeetCodeStats(student.leetcodeLink)
+          : { ok: false, error: "No LeetCode link" };
+
+        if (!statsResult.ok) {
+          failedStudents++;
+          console.log(`      ⚠️ Stats unavailable for ${student.rollNo}: ${statsResult.error}`);
         }
 
-        // 3. Ultimate Fallback: Fetch from the MAIN database if still empty
-        if (students.length === 0) {
-            const { getStudentModel } = await import('../models/Student.js');
-            const MainStudent = getStudentModel(Number(batchYear));
-            students = await MainStudent.find({ className });
+        const existingReport = await MonthlyReport.findOne({ rollNo: student.rollNo, month }).lean();
 
-            if (students.length > 0) {
-                console.log(`ℹ️ [Sync] Synced ${students.length} students from Main DB for Batch ${batchYear} Class ${className}`);
+        let baselineTotal = 0;
+        if (!existingReport && wkNum === 1) {
+          const lastMonthReport = await MonthlyReport.findOne({
+            rollNo: student.rollNo,
+            month: { $ne: month },
+          })
+            .sort({ reportDate: -1 })
+            .select("weeklyPerformance")
+            .lean();
+
+          if (lastMonthReport?.weeklyPerformance?.length > 0) {
+            const validWeeks = lastMonthReport.weeklyPerformance
+              .filter((w) => !w.statsUnavailable && w.solved && typeof w.solved.total === "number")
+              .sort((a, b) => a.weekNumber - b.weekNumber);
+            if (validWeeks.length > 0) {
+              baselineTotal = validWeeks[validWeeks.length - 1].solved.total;
             }
+          }
         }
 
-        if (students.length === 0) {
-            console.log(`⚠️ No students found for Batch ${batchYear} Class ${className} in either DB.`);
-            return [];
+        const result = buildWeeklyUpsertOperation({
+          student,
+          batchYear,
+          month,
+          weekNumber: wkNum,
+          statsResult,
+          existingReport,
+          baselineTotal,
+        });
+
+        if (result.skipped) {
+          preserved++;
+        } else {
+          ops.push(result.operation);
+          updated++;
         }
+      })
+    );
 
-        const reportData = [];
-        const batchSize = 30;
-
-        for (let i = 0; i < students.length; i += batchSize) {
-            const batch = students.slice(i, i + batchSize);
-            const ops = [];
-
-            console.log(`   - [${className}] Processing students ${i + 1} to ${Math.min(i + batchSize, students.length)} of ${students.length}...`);
-
-            await Promise.all(batch.map(async (student) => {
-                let currentStats = { easy: 0, medium: 0, hard: 0, total: 0 };
-
-                if (student.leetcodeLink) {
-                    let retries = 3;
-                    while (retries > 0) {
-                        try {
-                            const username = extractUsername(student.leetcodeLink);
-                            if (username) {
-                                const apiRes = await fetch(`https://leetcode-stats-api.vercel.app/${username}`, {
-                                    signal: AbortSignal.timeout(5000)
-                                });
-                                if (apiRes.ok) {
-                                    const data = await apiRes.json();
-                                    if (data.status === "success" || data.totalSolved !== undefined) {
-                                        currentStats = {
-                                            easy: data.easySolved || 0,
-                                            medium: data.mediumSolved || 0,
-                                            hard: data.hardSolved || 0,
-                                            total: data.totalSolved || 0,
-                                            date: new Date()
-                                        };
-                                    }
-                                    break;
-                                } else {
-                                    // Handle non-ok response by decrementing retries
-                                    retries--;
-                                    if (retries === 0) {
-                                        console.log(`      ⚠️ API Error for ${student.rollNo}: HTTP ${apiRes.status}`);
-                                    } else {
-                                        await new Promise(resolve => setTimeout(resolve, 1000));
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
-                        } catch (err) {
-                            retries--;
-                            if (retries > 0) {
-                                await new Promise(resolve => setTimeout(resolve, 1000));
-                            } else {
-                                console.log(`      ⚠️ API Timeout/Error for ${student.rollNo}: ${err.message}`);
-                            }
-                        }
-                    }
-                }
-
-                if (Number(weekNumber) === 1) {
-                    const lastMonthReport = await MonthlyReport.findOne({
-                        rollNo: student.rollNo,
-                        month: { $ne: month }
-                    }).sort({ reportDate: -1 }).select('weeklyPerformance');
-
-                    let baselineTotal = 0;
-                    if (lastMonthReport && lastMonthReport.weeklyPerformance.length > 0) {
-                        baselineTotal = lastMonthReport.weeklyPerformance[lastMonthReport.weeklyPerformance.length - 1].solved.total;
-                    }
-
-                    ops.push({
-                        insertOne: {
-                            document: {
-                                rollNo: student.rollNo,
-                                registerNo: student.registerNo,
-                                name: student.name,
-                                leetcodeLink: student.leetcodeLink,
-                                className: student.className,
-                                batchYear: Number(batchYear),
-                                month: month,
-                                startTotal: baselineTotal,
-                                weeklyPerformance: [{
-                                    weekNumber: 1,
-                                    date: new Date(),
-                                    solved: currentStats,
-                                    performanceCategory: "Average"
-                                }]
-                            }
-                        }
-                    });
-                } else {
-                    const existingReport = await MonthlyReport.findOne({ rollNo: student.rollNo, month: month });
-                    let updateData;
-
-                    if (!existingReport) {
-                        updateData = {
-                            $setOnInsert: {
-                                rollNo: student.rollNo,
-                                registerNo: student.registerNo,
-                                name: student.name,
-                                leetcodeLink: student.leetcodeLink,
-                                className: student.className,
-                                batchYear: Number(batchYear),
-                                startTotal: currentStats.total
-                            },
-                            $push: {
-                                weeklyPerformance: {
-                                    weekNumber: Number(weekNumber),
-                                    date: new Date(),
-                                    solved: currentStats,
-                                    performanceCategory: "Average"
-                                }
-                            }
-                        };
-                    } else {
-                        const existingWeekIndex = existingReport.weeklyPerformance.findIndex(w => w.weekNumber === Number(weekNumber));
-                        if (existingWeekIndex !== -1) {
-                            const updateKey = `weeklyPerformance.${existingWeekIndex}`;
-                            updateData = {
-                                $set: {
-                                    [updateKey]: {
-                                        weekNumber: Number(weekNumber),
-                                        date: new Date(),
-                                        solved: currentStats,
-                                        performanceCategory: "Average"
-                                    }
-                                }
-                            };
-                        } else {
-                            updateData = {
-                                $push: {
-                                    weeklyPerformance: {
-                                        weekNumber: Number(weekNumber),
-                                        date: new Date(),
-                                        solved: currentStats,
-                                        performanceCategory: "Average"
-                                    }
-                                }
-                            };
-                        }
-
-                        if (Number(weekNumber) === 5) {
-                            const totalMonthlySolved = currentStats.total - existingReport.startTotal;
-                            let overallStatus = "Average";
-                            if (totalMonthlySolved >= 17) overallStatus = "Consistent";
-                            else if (totalMonthlySolved <= 10) overallStatus = "Low";
-                            updateData.$set = { ...updateData.$set, overallStatus };
-                        }
-                    }
-
-                    ops.push({
-                        updateOne: {
-                            filter: { rollNo: student.rollNo, month: month },
-                            update: updateData,
-                            upsert: true
-                        }
-                    });
-                }
-            }));
-
-            // Incremental save per batch
-            if (ops.length > 0) {
-                await MonthlyReport.bulkWrite(ops);
-            }
-
-            if (i + batchSize < students.length) await new Promise(resolve => setTimeout(resolve, 300));
-        }
-
-        return { success: true, count: students.length };
-    } catch (err) {
-        console.error("Error in generateMonthlyReport:", err);
-        throw err;
+    if (ops.length > 0) {
+      await MonthlyReport.bulkWrite(ops);
     }
+
+    if (i + batchSize < students.length) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  return {
+    success: true,
+    count: students.length,
+    updated,
+    failedStudents,
+    preserved,
+  };
 }
 
 /**
- * Generates an Excel report for a specific class and emails it to the recipient.
+ * Generates an Excel report for a specific class and emails it with duplicate prevention.
  */
-export async function generateAndEmailMonthlySummary(batchYear, className, month) {
-    try {
-        const MonthlyReport = getMonthlyReportModel(Number(batchYear));
-        const reports = await MonthlyReport.find({ className, month }).sort({ rollNo: 1 });
+export async function generateAndEmailMonthlySummary(
+  batchYear,
+  className,
+  month,
+  { force = false, emailSender = sendMonthlyReportEmail, recipientOverride = null } = {}
+) {
+  const MonthlyReport = getMonthlyReportModel(Number(batchYear));
+  const reports = await MonthlyReport.find({ className, month }).sort({ rollNo: 1 }).lean();
 
-        if (reports.length === 0) {
-            console.log(`⚠️ [Email] No reports found for Batch ${batchYear} Class ${className} in ${month}. Skipping email.`);
-            return;
-        }
+  if (reports.length === 0) {
+    console.log(`⚠️ [Email] No reports found for Batch ${batchYear} Class ${className} in ${month}. Skipping.`);
+    return { status: "skipped", reason: "no_reports" };
+  }
 
-        console.log(`📊 [Email] Generating Excel for Batch ${batchYear} Class ${className}...`);
-        const excelBuffer = await generateMonthlyExcel(reports, className, batchYear, month);
+  const recipients = parseRecipients(recipientOverride);
+  const recipientKey = recipients.join(", ");
+  const EmailDelivery = monthlyDB?.readyState === 1 ? getEmailDeliveryModel() : null;
 
-        console.log(`📧 [Email] Sending report to recipient...`);
-        await sendMonthlyReportEmail(excelBuffer, className, batchYear, month);
+  if (!force && EmailDelivery && recipientKey) {
+    const alreadySent = await EmailDelivery.findOne({
+      month,
+      batchYear: Number(batchYear),
+      className,
+      recipient: recipientKey,
+      status: { $in: ["accepted", "sent", "delivered"] },
+    }).lean();
 
-        console.log(`✅ [Email] Successfully processed Batch ${batchYear} Class ${className}`);
-    } catch (err) {
-        console.error(`❌ [Email] Failed to process Batch ${batchYear} Class ${className}:`, err.message);
+    if (alreadySent) {
+      console.log(`ℹ️ [Email] Duplicate prevented for Batch ${batchYear} Class ${className} (${month}). Already ${alreadySent.status} at ${alreadySent.sentAt?.toISOString()}.`);
+      return { status: "skipped", reason: "already_sent", sentAt: alreadySent.sentAt };
     }
+  }
+
+  console.log(`📊 [Email] Generating Excel for Batch ${batchYear} Class ${className} (${month})...`);
+  const excelBuffer = await generateMonthlyExcel(reports, className, batchYear, month);
+
+  try {
+    const sendResult = await emailSender(excelBuffer, className, batchYear, month, {
+      recipient: recipientOverride,
+    });
+
+    if (EmailDelivery && sendResult?.recipient) {
+      await EmailDelivery.findOneAndUpdate(
+        {
+          month,
+          batchYear: Number(batchYear),
+          className,
+          recipient: sendResult.recipient,
+        },
+        {
+          $set: {
+            provider: sendResult.provider || resolveEmailProvider(),
+            fileName: sendResult.fileName || null,
+            status: sendResult.status || "accepted",
+            deliveryConfirmed: Boolean(sendResult.deliveryConfirmed),
+            messageId: sendResult.messageId || null,
+            lastError: null,
+            sentAt: new Date(),
+            updatedAt: new Date(),
+          },
+          $inc: { attempts: sendResult.attempts || 1 },
+        },
+        { upsert: true }
+      );
+    }
+
+    return {
+      status: sendResult?.status || "accepted",
+      provider: sendResult?.provider,
+      deliveryConfirmed: Boolean(sendResult?.deliveryConfirmed),
+      fileName: sendResult?.fileName,
+      messageId: sendResult?.messageId,
+    };
+  } catch (err) {
+    if (EmailDelivery && recipientKey) {
+      await EmailDelivery.findOneAndUpdate(
+        {
+          month,
+          batchYear: Number(batchYear),
+          className,
+          recipient: recipientKey,
+        },
+        {
+          $set: {
+            provider: resolveEmailProvider(),
+            status: "failed",
+            deliveryConfirmed: false,
+            lastError: err.message,
+            updatedAt: new Date(),
+          },
+          $inc: { attempts: err.attempts || 1 },
+        },
+        { upsert: true }
+      );
+    }
+    throw err;
+  }
 }
 
 /**
- * Orchestrates sending monthly reports for all classes at the end of the month.
- * @param {string} dayOverride - Optional day to trigger (usually 2)
- * @param {string} monthOverride - Optional month string (e.g. "March 2026")
+ * Verifies that Week 5 stats collection for targetMonth is complete
+ * and not actively running before sending monthly emails.
  */
-export async function sendAllMonthlyReports(dayOverride = null, monthOverride = null) {
-    const today = new Date();
-    const day = dayOverride || today.getDate();
+export function evaluateWeek5Completeness({
+  isWeek5Locked = false,
+  latestWeek5Run = null,
+  week5DocCount = 0,
+} = {}) {
+  if (isWeek5Locked) {
+    return { ready: false, reason: "week5_in_progress" };
+  }
+  if (latestWeek5Run && latestWeek5Run.status === "running") {
+    return { ready: false, reason: "week5_running" };
+  }
+  if (latestWeek5Run && latestWeek5Run.status === "failed") {
+    return { ready: false, reason: "week5_failed" };
+  }
+  if (week5DocCount === 0) {
+    return { ready: false, reason: "week5_missing" };
+  }
+  return { ready: true, reason: "ok" };
+}
 
-    // Trigger on Day 2 or if a month is explicitly provided (manual trigger)
-    if (day == 2 || monthOverride || dayOverride) {
-        console.log(`\n📧 [Email] Starting ${monthOverride ? 'Manual' : 'Automated'} Monthly Report Delivery...`);
+async function checkWeek5ReadyForEmail(targetMonth) {
+  const week5LockKey = `stats:${targetMonth}:5`;
+  const locked = await isJobLocked(week5LockKey);
 
+  let latestWeek5Run = null;
+  if (monthlyDB?.readyState === 1) {
+    const AutomationRun = getAutomationRunModel();
+    latestWeek5Run = await AutomationRun.findOne({
+      jobType: "stats",
+      targetMonth,
+      weekNumber: 5,
+    })
+      .sort({ startedAt: -1 })
+      .lean();
+  }
+
+  let week5DocCount = 0;
+  const batches = await discoverActiveBatches();
+  for (const batchInfo of batches) {
+    const MonthlyReport = getMonthlyReportModel(batchInfo.startYear);
+    const count = await MonthlyReport.countDocuments({
+      month: targetMonth,
+      "weeklyPerformance.weekNumber": 5,
+    });
+    week5DocCount += count;
+  }
+
+  return evaluateWeek5Completeness({
+    isWeek5Locked: locked,
+    latestWeek5Run,
+    week5DocCount,
+  });
+}
+
+/**
+ * Orchestrates sending monthly reports for all classes.
+ */
+export async function sendAllMonthlyReports(
+  dayOverride = null,
+  monthOverride = null,
+  { triggerSource = "manual", force = false } = {}
+) {
+  const ist = getISTDateParts();
+  const day = dayOverride ? Number(dayOverride) : ist.day;
+
+  if (!(day === 2 || monthOverride || dayOverride)) {
+    console.log(`ℹ️ [Email] IST day ${day} is not a scheduled email delivery day.`);
+    return { status: "skipped", reason: "not_scheduled_day", day };
+  }
+
+  const targetMonth = monthOverride || getPreviousMonthInfo(ist.monthIndex, ist.year).monthLabel;
+  const lockKey = `email:${targetMonth}`;
+
+  if (activeJobs.has(lockKey)) {
+    console.warn(`⚠️ [Email] Skipping overlapping in-process email execution for ${targetMonth}.`);
+    return { status: "skipped", reason: "already_running", targetMonth };
+  }
+
+  const dbLock = await acquireJobLock(lockKey);
+  if (!dbLock.acquired && dbLock.reason === "already_locked") {
+    console.warn(`⚠️ [Email] Skipping overlapping cross-process email execution for ${targetMonth}.`);
+    return { status: "skipped", reason: "already_locked", targetMonth };
+  }
+
+  activeJobs.add(lockKey);
+  const runLog = await startRunLog({
+    jobType: "email",
+    triggerSource,
+    targetMonth,
+    weekNumber: null,
+  });
+
+  const summary = { sent: 0, skipped: 0, failed: 0, errors: [], deliveryConfirmed: false };
+
+  try {
+    if (!monthlyDB.db) {
+      throw new Error("Monthly database connection not ready.");
+    }
+
+    if (!force) {
+      const readiness = await checkWeek5ReadyForEmail(targetMonth);
+      if (!readiness.ready) {
+        console.warn(`⚠️ [Email] Holding email delivery for ${targetMonth}: ${readiness.reason}`);
+        await finishRunLog(runLog, {
+          status: "skipped",
+          summary: { ...summary, reason: readiness.reason },
+          errorMessage: `Week 5 report not ready for ${targetMonth} (${readiness.reason}).`,
+        });
+        return { status: "skipped", reason: readiness.reason, targetMonth };
+      }
+    }
+
+    console.log(`\n📧 [Email] Starting ${triggerSource} Monthly Report Delivery for ${targetMonth}...`);
+    const batches = await discoverActiveBatches();
+
+    for (const batchInfo of batches) {
+      const batchYear = batchInfo.startYear;
+      const MonthlyReport = getMonthlyReportModel(batchYear);
+      let distinctClasses = await MonthlyReport.distinct("className", { month: targetMonth });
+
+      if (distinctClasses.length === 0) {
+        continue;
+      }
+
+      if (batchYear < 2025) {
+        distinctClasses = distinctClasses.filter((c) => c !== "D");
+      }
+
+      for (const className of distinctClasses.sort()) {
         try {
-            if (!monthlyDB.db) {
-                console.error("❌ [Email] Database connection not ready. Please check your MONGO_URI and network connection.");
-                return;
-            }
-            const collections = await monthlyDB.db.listCollections().toArray();
-            const studentCollections = [];
-
-            for (const col of collections) {
-                if (/^\d{4}-\d{4}$/.test(col.name)) {
-                    studentCollections.push({
-                        name: col.name,
-                        startYear: parseInt(col.name.split('-')[0])
-                    });
-                }
-            }
-
-            const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-
-            let currentMonth = monthOverride;
-
-            if (!currentMonth) {
-                // Default logic: Week 5 triggered on 2nd of month refers to PREVIOUS month
-                let reportMonthIndex = today.getMonth() - 1;
-                let reportYear = today.getFullYear();
-                if (reportMonthIndex < 0) {
-                    reportMonthIndex = 11;
-                    reportYear = reportYear - 1;
-                }
-                currentMonth = `${monthNames[reportMonthIndex]} ${reportYear}`;
-            }
-
-            console.log(`📅 [Email] Target Month: ${currentMonth}`);
-
-            for (const batchInfo of studentCollections) {
-                const batchYear = batchInfo.startYear;
-                const { getStudentModel } = await import('../models/Student.js');
-                const Student = getStudentModel(batchYear, monthlyDB);
-                const distinctClasses = await Student.distinct('className');
-
-                for (const className of distinctClasses) {
-                    await generateAndEmailMonthlySummary(batchYear, className, currentMonth);
-                }
-            }
-            console.log(`✅ [Email] All scheduled monthly reports have been processed.\n`);
+          const result = await generateAndEmailMonthlySummary(batchYear, className, targetMonth, { force });
+          if (result.status === "accepted" || result.status === "sent") summary.sent++;
+          else summary.skipped++;
         } catch (err) {
-            console.error("❌ [Email] Error in batch email process:", err);
+          summary.failed++;
+          summary.errors.push(`${batchYear}-${className}: ${err.message}`);
+          console.error(`❌ [Email] Failed for Batch ${batchYear} Class ${className}:`, err.message);
         }
-    } else {
-        console.log(`ℹ️ [Email] Day ${day} is not a scheduled email delivery day.`);
+      }
     }
+
+    const finalStatus =
+      summary.failed === 0
+        ? summary.sent === 0 && summary.skipped === 0
+          ? "failed"
+          : "completed"
+        : summary.sent > 0
+          ? "partial"
+          : "failed";
+
+    await finishRunLog(runLog, {
+      status: finalStatus,
+      summary,
+      errorMessage: summary.errors.length > 0 ? summary.errors.join(" | ") : null,
+    });
+
+    console.log(`✅ [Email] Delivery finished (${finalStatus}):`, summary);
+    return { status: finalStatus, targetMonth, ...summary };
+  } catch (err) {
+    await finishRunLog(runLog, { status: "failed", summary, errorMessage: err.message });
+    console.error("❌ [Email] Error in batch email process:", err);
+    throw err;
+  } finally {
+    activeJobs.delete(lockKey);
+    if (dbLock.acquired) {
+      await releaseJobLock(lockKey, dbLock.ownerId);
+    }
+  }
 }
 
 /**
- * Cleans up the monthly database by deleting all records.
- * This is triggered at the start of a new month cycle (Day 3).
+ * Cleans up the monthly database ONLY when explicitly confirmed.
+ * Automatic destructive cleanup on Day 3 is disabled to preserve historical reports.
  */
-export async function cleanupMonthlyDatabase() {
-    console.log(`\n🧹 [Cleanup] Starting Monthly Database Refresh...`);
-    try {
-        if (!monthlyDB.db) {
-            console.error("❌ [Cleanup] Database connection not ready. Cannot perform cleanup.");
-            return;
-        }
-        const collections = await monthlyDB.db.listCollections().toArray();
-        let deletedCount = 0;
+export async function cleanupMonthlyDatabase({ confirmDestructive = false, triggerSource = "manual" } = {}) {
+  if (!confirmDestructive) {
+    console.log("🛡️ [Cleanup] Destructive cleanup refused because confirmDestructive=true was not provided.");
+    return {
+      status: "skipped",
+      reason: "confirmation_required",
+      message: "Automatic/unconfirmed monthly database cleanup is disabled to preserve historical reports.",
+    };
+  }
 
-        for (const col of collections) {
-            if (/^\d{4}-\d{4}$/.test(col.name)) {
-                const result = await monthlyDB.db.collection(col.name).deleteMany({});
-                deletedCount += result.deletedCount;
-                console.log(`   - Cleared ${result.deletedCount} records from collection ${col.name}`);
-            }
-        }
-        console.log(`✅ [Cleanup] Database refresh completed. Total records cleared: ${deletedCount}\n`);
-    } catch (err) {
-        console.error("❌ [Cleanup] Error during database refresh:", err);
-        throw err;
+  const lockKey = "cleanup:monthly";
+  if (activeJobs.has(lockKey)) {
+    return { status: "skipped", reason: "already_running" };
+  }
+
+  activeJobs.add(lockKey);
+  const runLog = await startRunLog({
+    jobType: "cleanup",
+    triggerSource,
+    targetMonth: getISTDateParts().monthLabel,
+    weekNumber: null,
+  });
+
+  try {
+    if (!monthlyDB.db) {
+      throw new Error("Monthly database connection not ready.");
     }
+    const collections = await monthlyDB.db.listCollections().toArray();
+    let deletedCount = 0;
+
+    for (const col of collections) {
+      if (/^\d{4}-\d{4}$/.test(col.name)) {
+        const result = await monthlyDB.db.collection(col.name).deleteMany({});
+        deletedCount += result.deletedCount;
+        console.log(`   - Cleared ${result.deletedCount} records from collection ${col.name}`);
+      }
+    }
+    await finishRunLog(runLog, { status: "completed", summary: { deletedCount } });
+    return { status: "completed", deletedCount };
+  } catch (err) {
+    await finishRunLog(runLog, { status: "failed", errorMessage: err.message });
+    throw err;
+  } finally {
+    activeJobs.delete(lockKey);
+  }
 }
 
 /**
- * Orchestrates the monthly report generation process across all batches and classes.
+ * Orchestrates the weekly/monthly report generation process across all active batches and classes.
  */
-export async function runReportProcess(dayOverride = null, weekNumberOverride = null) {
-    const today = new Date();
-    const day = dayOverride || today.getDate();
+export async function runReportProcess(
+  dayOverride = null,
+  weekNumberOverride = null,
+  { triggerSource = "manual", monthOverride = null } = {}
+) {
+  const ist = getISTDateParts();
+  const day = dayOverride ? Number(dayOverride) : ist.day;
+  const weekNumber = weekNumberOverride ? Number(weekNumberOverride) : getWeekNumberForDay(day);
 
-    let weekNumber = weekNumberOverride;
-    if (!weekNumber) {
-        if (day == 4) weekNumber = 1;
-        else if (day == 11) weekNumber = 2;
-        else if (day == 18) weekNumber = 3;
-        else if (day == 25) weekNumber = 4;
-        else if (day == 2) weekNumber = 5;
+  if (!weekNumber || weekNumber < 1 || weekNumber > 5) {
+    console.log(`ℹ️ [Service] IST day ${day} is not a scheduled report day.`);
+    return { status: "skipped", reason: "not_scheduled_day", day };
+  }
+
+  const targetMonth = monthOverride || getReportMonthForWeek(new Date(), weekNumber);
+  const lockKey = `stats:${targetMonth}:${weekNumber}`;
+
+  if (activeJobs.has(lockKey)) {
+    console.warn(`⚠️ [Service] Skipping overlapping in-process report run for ${targetMonth} Week ${weekNumber}.`);
+    return { status: "skipped", reason: "already_running", targetMonth, weekNumber };
+  }
+
+  const dbLock = await acquireJobLock(lockKey);
+  if (!dbLock.acquired && dbLock.reason === "already_locked") {
+    console.warn(`⚠️ [Service] Skipping overlapping cross-process report run for ${targetMonth} Week ${weekNumber}.`);
+    return { status: "skipped", reason: "already_locked", targetMonth, weekNumber };
+  }
+
+  activeJobs.add(lockKey);
+  const runLog = await startRunLog({
+    jobType: "stats",
+    triggerSource,
+    targetMonth,
+    weekNumber,
+  });
+
+  const summary = {
+    batchesProcessed: 0,
+    classesProcessed: 0,
+    classesFailed: 0,
+    totalStudents: 0,
+    updated: 0,
+    failedStudents: 0,
+    preserved: 0,
+    errors: [],
+  };
+
+  try {
+    if (!monthlyDB.db) {
+      throw new Error("Monthly database connection not ready. Aborting report process.");
     }
 
-    if (weekNumber > 0) {
-        console.log(`\n📅 [Service] Triggering Weekly Report (Week ${weekNumber})`);
+    console.log(`\n📅 [Service] Triggering Report (${targetMonth} | Week ${weekNumber} | Source: ${triggerSource})`);
+    const batches = await discoverActiveBatches();
 
+    if (batches.length === 0) {
+      throw new Error("No active student batch collections found in either VCET or Monthly database.");
+    }
+
+    for (const batchInfo of batches) {
+      const batchYear = batchInfo.startYear;
+      let distinctClasses = [];
+
+      if (mongoose.connection?.readyState === 1) {
+        const MainStudent = getStudentModel(batchYear);
+        distinctClasses = await MainStudent.distinct("className");
+      }
+      if (distinctClasses.length === 0) {
+        const MonthlyStudent = getStudentModel(batchYear, monthlyDB);
+        distinctClasses = await MonthlyStudent.distinct("className");
+      }
+
+      if (batchYear < 2025) {
+        distinctClasses = distinctClasses.filter((c) => c !== "D");
+      }
+
+      summary.batchesProcessed++;
+      console.log(`📊 [Service] Processing Batch ${batchYear} Class(es): ${distinctClasses.sort().join(", ")}`);
+
+      for (const className of distinctClasses.sort()) {
         try {
-            if (!monthlyDB.db) {
-                console.error("❌ [Service] Database connection not ready. Aborting report process.");
-                return;
-            }
-            const collections = await monthlyDB.db.listCollections().toArray();
-            const studentCollections = [];
-
-            for (const col of collections) {
-                if (/^\d{4}-\d{4}$/.test(col.name)) {
-                    const count = await monthlyDB.db.collection(col.name).countDocuments();
-                    if (count > 0) {
-                        studentCollections.push({
-                            name: col.name,
-                            startYear: parseInt(col.name.split('-')[0])
-                        });
-                    }
-                }
-            }
-
-            const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-            let reportMonthIndex = today.getMonth();
-            let reportYear = today.getFullYear();
-
-            if (weekNumber === 5) {
-                reportMonthIndex = reportMonthIndex - 1;
-                if (reportMonthIndex < 0) { reportMonthIndex = 11; reportYear = reportYear - 1; }
-            }
-
-            const currentMonth = `${monthNames[reportMonthIndex]} ${reportYear}`;
-
-            for (const batchInfo of studentCollections) {
-                const batchYear = batchInfo.startYear;
-                const { getStudentModel } = await import('../models/Student.js');
-                const Student = getStudentModel(batchYear, monthlyDB);
-                let distinctClasses = await Student.distinct('className');
-
-                if (batchYear < 2025) {
-                    distinctClasses = distinctClasses.filter(c => c !== 'D');
-                }
-
-                console.log(`📊 [Service] Processing Batch ${batchYear} Class(es): ${distinctClasses.join(', ')}`);
-
-                for (const className of distinctClasses) {
-                    try {
-                        console.log(`   - Processing Class ${className}...`);
-                        await generateMonthlyReport(batchYear, className, currentMonth, weekNumber);
-                    } catch (err) {
-                        console.error(`❌ [Service] Failed for Batch ${batchYear} Class ${className}:`, err.message);
-                    }
-                }
-            }
+          console.log(`   - Processing Class ${className}...`);
+          const classResult = await generateMonthlyReport(batchYear, className, targetMonth, weekNumber);
+          summary.classesProcessed++;
+          summary.totalStudents += classResult.count;
+          summary.updated += classResult.updated;
+          summary.failedStudents += classResult.failedStudents;
+          summary.preserved += classResult.preserved;
         } catch (err) {
-            console.error("❌ [Service] Error in report process:", err);
-            throw err;
+          summary.classesFailed++;
+          summary.errors.push(`${batchYear}-${className}: ${err.message}`);
+          console.error(`❌ [Service] Failed for Batch ${batchYear} Class ${className}:`, err.message);
         }
-    } else {
-        console.log(`ℹ️ [Service] Day ${day} is not a scheduled report day.`);
+      }
     }
+
+    const finalStatus =
+      summary.classesFailed === 0
+        ? summary.failedStudents > 0
+          ? "partial"
+          : "completed"
+        : summary.classesProcessed > 0
+          ? "partial"
+          : "failed";
+
+    await finishRunLog(runLog, {
+      status: finalStatus,
+      summary,
+      errorMessage: summary.errors.length > 0 ? summary.errors.join(" | ") : null,
+    });
+
+    console.log(`✅ [Service] Report run finished (${finalStatus}):`, summary);
+    return { status: finalStatus, targetMonth, weekNumber, ...summary };
+  } catch (err) {
+    await finishRunLog(runLog, { status: "failed", summary, errorMessage: err.message });
+    console.error("❌ [Service] Error in report process:", err);
+    throw err;
+  } finally {
+    activeJobs.delete(lockKey);
+    if (dbLock.acquired) {
+      await releaseJobLock(lockKey, dbLock.ownerId);
+    }
+  }
+}
+
+/**
+ * Returns recent automation logs, email deliveries, active locks, and missed schedules.
+ */
+export async function getAutomationStatus() {
+  const ist = getISTDateParts();
+  let recentRuns = [];
+  let recentEmails = [];
+  let missedSchedules = [];
+
+  if (monthlyDB?.readyState === 1) {
+    const AutomationRun = getAutomationRunModel();
+    const EmailDelivery = getEmailDeliveryModel();
+    recentRuns = await AutomationRun.find().sort({ startedAt: -1 }).limit(25).lean();
+    recentEmails = await EmailDelivery.find().sort({ updatedAt: -1 }).limit(30).lean();
+    missedSchedules = detectMissedSchedules(new Date(), recentRuns);
+  }
+
+  let emailProvider = "brevo";
+  try {
+    emailProvider = resolveEmailProvider();
+  } catch {
+    emailProvider = "invalid";
+  }
+
+  return {
+    istTime: ist,
+    activeJobs: getActiveJobs(),
+    scheduler: {
+      primary: "github_actions",
+      internalCronEnabled: process.env.ENABLE_INTERNAL_CRON === "true",
+    },
+    dbStatus: {
+      vcetConnected: mongoose.connection?.readyState === 1,
+      monthlyConnected: monthlyDB?.readyState === 1,
+    },
+    emailConfig: {
+      provider: emailProvider,
+      hasBrevoApiKey: Boolean(process.env.BREVO_API_KEY),
+      hasEmailFrom: Boolean(process.env.EMAIL_FROM || process.env.EMAIL_USER),
+      hasEmailUser: Boolean(process.env.EMAIL_USER),
+      hasEmailPass: Boolean(process.env.EMAIL_PASS),
+      hasReportRecipient: Boolean(process.env.REPORT_RECIPIENT),
+      hasSmtpHost: Boolean(process.env.SMTP_HOST),
+    },
+    missedSchedules,
+    recentRuns,
+    recentEmails,
+  };
 }

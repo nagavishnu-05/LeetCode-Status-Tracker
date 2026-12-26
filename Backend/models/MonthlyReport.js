@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { monthlyDB } from "../config/db.js";
+import { getISTDateParts } from "../utils/dateUtils.js";
 
 const monthlyReportSchema = new mongoose.Schema({
     rollNo: { type: String, required: true },
@@ -11,10 +12,7 @@ const monthlyReportSchema = new mongoose.Schema({
     month: {
         type: String,
         required: true,
-        default: () => {
-            const date = new Date();
-            return date.toLocaleString('default', { month: 'long' }) + " " + date.getFullYear();
-        }
+        default: () => getISTDateParts().monthLabel
     },
     startTotal: { type: Number, default: 0 }, // Total solved at the start of the month
     reportDate: { type: Date, default: Date.now },
@@ -28,6 +26,7 @@ const monthlyReportSchema = new mongoose.Schema({
                 hard: { type: Number, default: 0 },
                 total: { type: Number, default: 0 },
             },
+            statsUnavailable: { type: Boolean, default: false },
             performanceCategory: {
                 type: String,
                 enum: ["Consistent", "Average", "Low"],
