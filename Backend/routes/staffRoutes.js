@@ -5,6 +5,7 @@ import {
   verifyStaffCredentials,
   issueStaffSessionToken,
 } from "../services/staffAuthService.js";
+import { sortStudentsNaturally } from "../utils/sortUtils.js";
 
 const router = express.Router();
 
@@ -41,9 +42,11 @@ router.get("/:staffId/students", async (req, res) => {
     // Get the model for this batch year
     const Student = getStudentModel(staff.batchYear);
 
-    const students = await Student.find({
-      className: staff.className,
-    }).sort({ rollNo: 1 });
+    const students = sortStudentsNaturally(
+      await Student.find({
+        className: staff.className,
+      }).lean()
+    );
 
     res.json(students);
   } catch (err) {
@@ -66,10 +69,27 @@ router.get("/distinct", async (req, res) => {
     const collections = await mongoose.connection.db.listCollections().toArray();
     const existingCollections = collections.map(c => c.name);
 
-    const validBatchYears = rawBatchYears.filter(year => {
-      const collectionName = `${year}-${year + 4}`;
-      return existingCollections.includes(collectionName);
-    });
+    // Lazily process expired batch deletions before listing Academic batches
+    const { processExpiredBatchDeletions } = await import("../services/batchDeletionService.js");
+    await processExpiredBatchDeletions();
+
+    // Include both Staff batches and newly created/imported Academic batches with real collections
+    // Exclude archived and pending-deletion batches immediately from Academic dropdowns
+    const { AcademicBatch } = await import("../models/Batch.js");
+    const allBatchDocs = await AcademicBatch.find({}, { batchYear: 1, archived: 1, deletionStatus: 1 }).lean();
+    const excludedYears = new Set(
+      allBatchDocs
+        .filter((b) => b.archived || b.deletionStatus === "pending_deletion")
+        .map((b) => b.batchYear)
+    );
+    const combinedYears = new Set([
+      ...rawBatchYears,
+      ...allBatchDocs.filter((b) => !excludedYears.has(b.batchYear)).map((b) => b.batchYear),
+    ]);
+
+    const validBatchYears = Array.from(combinedYears)
+      .filter((year) => !excludedYears.has(year) && existingCollections.includes(`${year}-${year + 4}`))
+      .sort((a, b) => a - b);
 
     res.json({ batchYears: validBatchYears, classNames });
   } catch (err) {

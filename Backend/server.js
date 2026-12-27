@@ -11,6 +11,7 @@ import roundsRoutes from "./routes/roundsRoutes.js";
 import monthlyReportRoutes from "./routes/monthlyReportRoutes.js";
 import legacyMonthlyRoutes from "./routes/legacyMonthlyRoutes.js";
 import groupRoutes from "./routes/groupRoutes.js";
+import adminRoutes from "./routes/adminRoutes.js";
 import { initCronJobs } from "./services/cronService.js";
 import {
   runReportProcess,
@@ -21,6 +22,7 @@ import {
 } from "./services/reportService.js";
 import { verifyEmailTransport } from "./services/emailService.js";
 import { verifyAdminSecret } from "./middleware/adminAuth.js";
+import { processExpiredBatchDeletions } from "./services/batchDeletionService.js";
 import { getISTDateParts, SCHEDULED_REPORT_DAYS } from "./utils/dateUtils.js";
 
 dotenv.config();
@@ -45,8 +47,16 @@ app.use(
   })
 );
 
-// Connect to Database
-connectDB();
+// Connect to Database & lazily finalize any pending batch deletions expired while sleeping
+connectDB().then(() => {
+  processExpiredBatchDeletions()
+    .then((res) => {
+      if (res.deletedCount > 0) {
+        console.log(`🧹 Finalized ${res.deletedCount} expired pending batch deletion(s) on startup.`);
+      }
+    })
+    .catch((err) => console.warn("⚠️ Startup batch deletion cleanup warning:", err.message));
+});
 
 // Initialize optional internal cron jobs (disabled by default; GitHub Actions is primary scheduler)
 const cronState = initCronJobs();
@@ -60,6 +70,7 @@ app.use("/rounds", roundsRoutes);
 app.use("/monthly-report", monthlyReportRoutes);
 app.use("/legacy-monthly", legacyMonthlyRoutes);
 app.use("/api/groups", groupRoutes);
+app.use("/api/admin", adminRoutes);
 
 // Health check endpoint to prevent Render from spinning down and verify DB readiness
 app.get("/health", (req, res) => {

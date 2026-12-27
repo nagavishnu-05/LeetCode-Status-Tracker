@@ -109,4 +109,66 @@ export function verifyStaffSessionToken(token, { now = Date.now() } = {}) {
   }
 }
 
+/**
+ * Verifies admin panel password server-side against ADMIN_PANEL_PASSWORD or ADMIN_TRIGGER_SECRET.
+ * Fails closed when neither is configured in production.
+ */
+export function verifyAdminPanelPassword(password) {
+  if (typeof password !== "string" || !password) return false;
+  const expected = process.env.ADMIN_PANEL_PASSWORD || process.env.ADMIN_TRIGGER_SECRET;
+  if (!expected) return false;
+  return timingSafeHexEqual(sha256Hex(password), sha256Hex(expected));
+}
+
+/**
+ * Issues a short-lived HMAC-signed admin session token scoped to `admin:manage`.
+ */
+export function issueAdminSessionToken(actor = "admin", { ttlMs = TOKEN_TTL_MS, now = Date.now() } = {}) {
+  const expiresAt = now + ttlMs;
+  const payload = {
+    sub: actor,
+    scope: "admin:manage",
+    iat: now,
+    exp: expiresAt,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url");
+
+  return {
+    token: `${encoded}.${sig}`,
+    expiresAt: new Date(expiresAt).toISOString(),
+  };
+}
+
+/**
+ * Validates an admin session token (`admin:manage` scope only).
+ */
+export function verifyAdminSessionToken(token, { now = Date.now() } = {}) {
+  if (!token || typeof token !== "string") return { valid: false };
+  const parts = token.split(".");
+  if (parts.length !== 2) return { valid: false };
+
+  const [encoded, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", getSigningSecret())
+    .update(encoded)
+    .digest("base64url");
+
+  if (!timingSafeHexEqual(providedSig, expectedSig)) {
+    return { valid: false };
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (payload.scope !== "admin:manage") return { valid: false };
+    if (typeof payload.exp !== "number" || payload.exp <= now) return { valid: false };
+    return { valid: true, actor: payload.sub, exp: payload.exp };
+  } catch {
+    return { valid: false };
+  }
+}
+
 export { DEFAULT_STAFF_HASHES };

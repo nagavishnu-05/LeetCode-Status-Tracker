@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { verifyStaffSessionToken } from "../services/staffAuthService.js";
+import { verifyStaffSessionToken, verifyAdminSessionToken } from "../services/staffAuthService.js";
 
 /**
  * Constant-time string comparison to avoid timing attacks on shared secrets.
@@ -82,5 +82,49 @@ export function verifyGroupReadToken(req, res, next) {
 
   return res.status(401).json({
     message: "Unauthorized: staff verification is required to access placement reports.",
+  });
+}
+
+/**
+ * Protects Admin Panel management endpoints (`/api/admin/manage/*`).
+ * Accepts either:
+ * 1. Valid `x-admin-secret` / Bearer matching ADMIN_TRIGGER_SECRET (server automation)
+ * 2. Valid short-lived `admin:manage` session token (`x-admin-token` / Bearer)
+ * Ordinary `placement:read` staff tokens are strictly REJECTED.
+ * Fails closed in production when secrets are missing.
+ */
+export function verifyAdminPanelAccess(req, res, next) {
+  const configuredSecret = process.env.ADMIN_TRIGGER_SECRET;
+  const configuredPanelPwd = process.env.ADMIN_PANEL_PASSWORD;
+  const isProduction = process.env.NODE_ENV === "production";
+
+  if (!configuredSecret && !configuredPanelPwd && isProduction) {
+    return res.status(503).json({
+      message: "Server misconfiguration: ADMIN_PANEL_PASSWORD or ADMIN_TRIGGER_SECRET must be set in production.",
+    });
+  }
+
+  const authHeader = req.headers?.["authorization"] || "";
+  const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+
+  const adminToken = req.headers?.["x-admin-token"] || bearerToken;
+  if (adminToken && verifyAdminSessionToken(adminToken).valid) {
+    return next();
+  }
+
+  const headerSecret = req.headers?.["x-admin-secret"];
+  if (
+    configuredSecret &&
+    (secretsMatch(headerSecret, configuredSecret) || secretsMatch(bearerToken, configuredSecret))
+  ) {
+    return next();
+  }
+
+  if (!configuredSecret && !configuredPanelPwd && !isProduction) {
+    return next();
+  }
+
+  return res.status(401).json({
+    message: "Unauthorized: administrator authentication required.",
   });
 }

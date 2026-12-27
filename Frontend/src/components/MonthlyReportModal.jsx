@@ -3,6 +3,7 @@ import { motion as Motion } from "framer-motion";
 import api from "../api";
 import * as XLSX from "xlsx";
 import { Calendar, Users, Download, X, ShieldCheck } from "lucide-react";
+import CustomSelect from "./CustomSelect";
 
 export default function MonthlyReportModal({
     isOpen,
@@ -178,12 +179,12 @@ export default function MonthlyReportModal({
     });
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-2 sm:p-4">
             <Motion.div
                 initial={{ opacity: 0, y: 20, scale: 0.95 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 transition={{ duration: 0.3, ease: "easeOut" }}
-                className="w-full max-w-7xl bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+                className="w-full max-w-[96vw] bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]"
             >
                 {/* Header */}
                 <div className="px-8 py-6 border-b border-gray-100 flex justify-between items-center bg-gray-50/50">
@@ -232,21 +233,14 @@ export default function MonthlyReportModal({
                                         <Calendar size={16} className="mr-2 text-blue-500" />
                                         Batch Year
                                     </label>
-                                    <select
-                                        className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all cursor-pointer"
+                                    <CustomSelect
                                         value={selectedBatch}
-                                        onChange={(e) => setSelectedBatch(e.target.value)}
-                                    >
-                                        <option value="">Select Batch</option>
-                                        {availableBatches.map((yr) => (
-                                            <option key={yr} value={yr}>{yr}</option>
-                                        ))}
-                                    </select>
-                                    <div className="absolute right-4 bottom-3.5 pointer-events-none text-gray-400">
-                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                                        </svg>
-                                    </div>
+                                        onChange={(val) => setSelectedBatch(val)}
+                                        placeholder="Select Batch"
+                                        ariaLabel="Select Batch"
+                                        accent="blue"
+                                        options={availableBatches.map((yr) => ({ value: String(yr), label: String(yr) }))}
+                                    />
                                 </div>
 
                                 <div className="relative group">
@@ -254,22 +248,15 @@ export default function MonthlyReportModal({
                                         <Users size={16} className="mr-2 text-purple-500" />
                                         Class
                                     </label>
-                                    <select
-                                        className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-900 focus:border-purple-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-purple-500/10 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                    <CustomSelect
                                         value={selectedClass}
-                                        onChange={(e) => setSelectedClass(e.target.value)}
+                                        onChange={(val) => setSelectedClass(val)}
+                                        placeholder="Select Class"
+                                        ariaLabel="Select Class"
+                                        accent="purple"
                                         disabled={!selectedBatch}
-                                    >
-                                        <option value="">Select Class</option>
-                                        {classOptions.map((cls) => (
-                                            <option key={cls} value={cls}>{cls}</option>
-                                        ))}
-                                    </select>
-                                    <div className="absolute right-4 bottom-3.5 pointer-events-none text-gray-400">
-                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                                        </svg>
-                                    </div>
+                                        options={classOptions.map((cls) => ({ value: cls, label: cls }))}
+                                    />
                                 </div>
 
                                 <div className="flex items-end">

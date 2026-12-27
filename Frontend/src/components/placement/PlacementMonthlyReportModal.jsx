@@ -3,6 +3,7 @@ import { motion as Motion } from "framer-motion";
 import { Calendar, Download, X, AlertTriangle, RefreshCw } from "lucide-react";
 import api from "../../api";
 import { classifyPlacementApiError } from "../../utils/apiErrors";
+import CustomSelect from "../CustomSelect";
 
 const MONTH_NAMES = [
   "January", "February", "March", "April", "May", "June",
@@ -163,12 +164,12 @@ export default function PlacementMonthlyReportModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-2 sm:p-4">
       <Motion.div
         initial={{ opacity: 0, y: 20, scale: 0.96 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.25 }}
-        className="w-full max-w-6xl bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="w-full max-w-[96vw] bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]"
       >
         <div className="px-6 sm:px-8 py-5 border-b border-gray-100 flex justify-between items-center bg-gray-50/50">
           <div>
@@ -198,21 +199,15 @@ export default function PlacementMonthlyReportModal({
                 <Calendar size={16} className="mr-2 text-purple-500" />
                 Month & Year
               </label>
-              <select
-                className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-900 focus:border-purple-500 focus:bg-white focus:outline-none"
+              <CustomSelect
                 value={selectedMonthKey}
-                onChange={(e) => setSelectedMonthKey(e.target.value)}
-              >
-                {availableMonths.length === 0 ? (
-                  <option value={selectedMonthKey}>{formatMonthLabel(selectedMonthKey)} (No snapshots)</option>
-                ) : (
-                  availableMonths.map((ym) => (
-                    <option key={ym} value={ym}>
-                      {formatMonthLabel(ym)}
-                    </option>
-                  ))
-                )}
-              </select>
+                onChange={(val) => setSelectedMonthKey(val)}
+                placeholder={`${formatMonthLabel(selectedMonthKey)} (No snapshots)`}
+                ariaLabel="Month and Year"
+                accent="purple"
+                disabled={availableMonths.length === 0}
+                options={availableMonths.map((ym) => ({ value: ym, label: formatMonthLabel(ym) }))}
+              />
             </div>
             <div className="flex items-end">
               <button

@@ -1,61 +1,86 @@
-name: HCL Daily LeetCode Report
+name: Placement Daily Reporting (4:00 PM / 4:15 PM IST)
 
 # Isolated from academic monthly-reports.yml.
-# Finalized schedule: Every day (including weekends) at 4:10 PM IST (10:40 AM UTC).
-# Target email delivery: within 4:15 PM IST.
-# Executes snapshot capture -> Excel comparison report -> automatic email to HCL_REPORT_RECIPIENT (bmk@vcet.ac.in).
+# Fixed daily schedule (Asia/Kolkata):
+#   - 4:00 PM IST (10:30 UTC): Capture & store daily snapshots for all enabled placement companies.
+#   - 4:15 PM IST (10:45 UTC): Generate Excel & email ONLY from stored 4:00 PM snapshots.
 on:
   schedule:
-    - cron: '40 10 * * *'
+    - cron: '30 10 * * *'   # 4:00 PM IST — Capture daily snapshots
+    - cron: '45 10 * * *'   # 4:15 PM IST — Send emails from stored snapshots
 
   workflow_dispatch:
     inputs:
-      slug:
-        description: 'Tracking group slug'
+      action:
+        description: 'Job action (capture or email)'
         required: true
-        default: 'hcl-2026'
-      emailOnlyRetry:
-        description: 'Retry email delivery only without re-fetching stats'
+        default: 'capture'
+        type: choice
+        options:
+          - capture
+          - email
+      slug:
+        description: 'Optional single company slug (leave blank for all active companies)'
         required: false
-        default: false
-        type: boolean
+        default: ''
       date:
         description: 'Optional YYYY-MM-DD reporting date override'
         required: false
         default: ''
 
 jobs:
-  hcl-daily-report:
+  placement-daily-job:
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Warm Up Render Backend
+      - name: Resolve Action
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ACTION="${{ github.event.inputs.action }}"
+          elif [ "${{ github.event.schedule }}" = "45 10 * * *" ]; then
+            ACTION="email"
+          else
+            ACTION="capture"
+          fi
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "Resolved action: $ACTION"
+
+      - name: Wake Render Backend & Verify DB Readiness
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
         run: |
           BASE_URL="${BACKEND_URL:-https://leetcode-status-tracker.onrender.com}"
-          for i in $(seq 1 6); do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "000")
-            echo "Attempt $i: HTTP $STATUS"
-            if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
+          for i in $(seq 1 8); do
+            BODY=$(curl -s --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "{}")
+            VCET_OK=$(echo "$BODY" | jq -r '.dbStatus.vcetConnected // false' 2>/dev/null || echo "false")
+            MONTHLY_OK=$(echo "$BODY" | jq -r '.dbStatus.monthlyConnected // false' 2>/dev/null || echo "false")
+            echo "Attempt $i: vcetConnected=$VCET_OK monthlyConnected=$MONTHLY_OK"
+            if [ "$VCET_OK" = "true" ] && [ "$MONTHLY_OK" = "true" ]; then
+              echo "Backend and both databases are ready."
               exit 0
             fi
             sleep 15
           done
+          echo "ERROR: Backend health check failed (.dbStatus.vcetConnected / .dbStatus.monthlyConnected not ready)."
+          exit 1
 
-      - name: Run Daily HCL Capture, Report & Email Pipeline
+      - name: Trigger Placement Scheduled Job
         env:
           ADMIN_TRIGGER_SECRET: ${{ secrets.ADMIN_TRIGGER_SECRET }}
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
-          SLUG: ${{ github.event.inputs.slug || 'hcl-2026' }}
-          EMAIL_ONLY_RETRY: ${{ github.event.inputs.emailOnlyRetry || 'false' }}
+          ACTION: ${{ steps.meta.outputs.action }}
+          SLUG: ${{ github.event.inputs.slug }}
           REPORT_DATE: ${{ github.event.inputs.date }}
         run: |
           BASE_URL="${BACKEND_URL:-https://leetcode-status-tracker.onrender.com}"
-          ENDPOINT="$BASE_URL/api/groups/$SLUG/daily-run"
+          ENDPOINT="$BASE_URL/api/groups/scheduled/$ACTION"
 
-          DATA=$(jq -n --argjson retry "$EMAIL_ONLY_RETRY" '{sendEmail: true, emailOnlyRetry: $retry}')
+          DATA="{}"
+          if [ -n "$SLUG" ]; then
+            DATA=$(echo "$DATA" | jq -c --arg s "$SLUG" '. + {slug: $s}')
+          fi
           if [ -n "$REPORT_DATE" ]; then
             DATA=$(echo "$DATA" | jq -c --arg d "$REPORT_DATE" '. + {periodKey: $d}')
           fi
@@ -66,7 +91,7 @@ jobs:
             -H "x-admin-secret: $ADMIN_TRIGGER_SECRET" \
             -d "$DATA" \
             --connect-timeout 15 \
-            --max-time 90 \
+            --max-time 120 \
             "$ENDPOINT")
 
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)

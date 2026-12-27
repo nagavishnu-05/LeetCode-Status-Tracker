@@ -64,17 +64,19 @@ jobs:
       - name: Warm Up Render Backend
         run: |
           BASE_URL="${{ secrets.BACKEND_URL || 'https://leetcode-status-tracker.onrender.com' }}"
-          echo "Pinging $BASE_URL/health to handle cold start..."
-          for i in $(seq 1 6); do
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "000")
-            echo "Attempt $i: HTTP $STATUS"
-            if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
-              echo "Backend is awake and healthy."
+          echo "Pinging $BASE_URL/health to verify DB readiness..."
+          for i in $(seq 1 8); do
+            BODY=$(curl -s --connect-timeout 10 --max-time 20 "$BASE_URL/health" || echo "{}")
+            VCET_OK=$(echo "$BODY" | jq -r '.dbStatus.vcetConnected // false' 2>/dev/null || echo "false")
+            MONTHLY_OK=$(echo "$BODY" | jq -r '.dbStatus.monthlyConnected // false' 2>/dev/null || echo "false")
+            echo "Attempt $i: vcetConnected=$VCET_OK monthlyConnected=$MONTHLY_OK"
+            if [ "$VCET_OK" = "true" ] && [ "$MONTHLY_OK" = "true" ]; then
+              echo "Backend and both databases are ready."
               exit 0
             fi
             sleep 15
           done
-          echo "Warning: Health check did not return 2xx after warmup retries; proceeding to trigger anyway."
+          echo "Warning: DB readiness check did not confirm both connections; proceeding to trigger."
 
       - name: Trigger Automation Job
         env:

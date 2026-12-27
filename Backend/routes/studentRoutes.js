@@ -1,5 +1,6 @@
 import express from "express";
 import { getStudentModel } from "../models/Student.js";
+import { sortStudentsNaturally } from "../utils/sortUtils.js";
 
 const router = express.Router();
 
@@ -14,9 +15,9 @@ router.get("/:className/:batchYear", async (req, res) => {
     // Get the model for this batch year
     const Student = getStudentModel(Number(batchYear));
 
-    const students = await Student.find({
-      className,
-    }).sort({ rollNo: 1 });
+    const students = sortStudentsNaturally(
+      await Student.find({ className }).lean()
+    );
 
     res.json(students);
   } catch (err) {

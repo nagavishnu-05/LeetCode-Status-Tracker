@@ -27,7 +27,11 @@ import {
 import { fetchLeetCodeStats } from "../services/reportService.js";
 import { generateGroupExcelReport, generateDailyComparisonExcel } from "../services/groupExcelService.js";
 import { sendGroupReportEmail } from "../services/groupEmailService.js";
-import { runDailyCohortPipeline } from "../services/groupDailyPipeline.js";
+import {
+  runDailyCohortPipeline,
+  runScheduledPlacementCapture,
+  runScheduledPlacementEmail,
+} from "../services/groupDailyPipeline.js";
 
 const router = express.Router();
 
@@ -88,13 +92,42 @@ async function loadGroupDataset(group, { startDate = null, endDate = null } = {}
 // GET /api/groups/catalog — public metadata only (company dropdown options; zero student data/PII)
 router.get("/catalog", async (req, res) => {
   try {
-    const groups = await TrackingGroup.find({ active: true })
+    const groups = await TrackingGroup.find({ active: true, archived: { $ne: true } })
       .select("name slug company")
       .sort({ company: 1, name: 1 })
       .lean();
     res.json({ groups });
   } catch (err) {
     res.status(500).json({ message: "Failed to fetch placement companies", error: err.message });
+  }
+});
+
+// POST /api/groups/scheduled/capture — Fixed 4:00 PM IST daily snapshot capture (admin secret protected)
+router.post("/scheduled/capture", verifyAdminSecret, async (req, res) => {
+  try {
+    const result = await runScheduledPlacementCapture({
+      periodKey: req.body?.periodKey || null,
+      slugFilter: req.body?.slug || null,
+    });
+    const status = result.status === "skipped" ? 409 : result.status === "failed" ? 500 : 200;
+    res.status(status).json(result);
+  } catch (err) {
+    res.status(500).json({ message: "Scheduled placement capture failed", error: err.message });
+  }
+});
+
+// POST /api/groups/scheduled/email — Fixed 4:15 PM IST email delivery from stored snapshots ONLY (admin secret protected)
+router.post("/scheduled/email", verifyAdminSecret, async (req, res) => {
+  try {
+    const result = await runScheduledPlacementEmail({
+      periodKey: req.body?.periodKey || null,
+      slugFilter: req.body?.slug || null,
+      forceEmail: Boolean(req.body?.forceEmail),
+    });
+    const status = result.status === "skipped" ? 409 : result.status === "failed" ? 500 : 200;
+    res.status(status).json(result);
+  } catch (err) {
+    res.status(500).json({ message: "Scheduled placement email failed", error: err.message });
   }
 });
 

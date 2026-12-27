@@ -330,27 +330,39 @@ describe("Email Service Reliability", () => {
   });
 
   it("verifies transport cleanly with mocked transporter", async () => {
-    const okResult = await verifyEmailTransport({
-      provider: "smtp",
-      transporter: { verify: async () => true },
-      recipient: "test@example.com",
-    });
-    assert.equal(okResult.ok, true);
+    const prevUser = process.env.EMAIL_USER;
+    const prevPass = process.env.EMAIL_PASS;
+    try {
+      process.env.EMAIL_USER = "mock@example.com";
+      process.env.EMAIL_PASS = "mock-pass";
 
-    const badResult = await verifyEmailTransport({
-      provider: "smtp",
-      transporter: {
-        verify: async () => {
-          const e = new Error("535 Username and Password not accepted");
-          e.code = "EAUTH";
-          throw e;
+      const okResult = await verifyEmailTransport({
+        provider: "smtp",
+        transporter: { verify: async () => true },
+        recipient: "test@example.com",
+      });
+      assert.equal(okResult.ok, true);
+
+      const badResult = await verifyEmailTransport({
+        provider: "smtp",
+        transporter: {
+          verify: async () => {
+            const e = new Error("535 Username and Password not accepted");
+            e.code = "EAUTH";
+            throw e;
+          },
         },
-      },
-      recipient: "test@example.com",
-    });
-    assert.equal(badResult.ok, false);
-    assert.equal(badResult.code, "EAUTH");
-    assert.match(badResult.hint, /App Password/i);
+        recipient: "test@example.com",
+      });
+      assert.equal(badResult.ok, false);
+      assert.equal(badResult.code, "EAUTH");
+      assert.match(badResult.hint, /App Password/i);
+    } finally {
+      if (prevUser === undefined) delete process.env.EMAIL_USER;
+      else process.env.EMAIL_USER = prevUser;
+      if (prevPass === undefined) delete process.env.EMAIL_PASS;
+      else process.env.EMAIL_PASS = prevPass;
+    }
   });
 });
 

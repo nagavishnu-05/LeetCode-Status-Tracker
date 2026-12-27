@@ -14,6 +14,7 @@ import {
   getReportMonthForWeek,
   detectMissedSchedules,
 } from "../utils/dateUtils.js";
+import { sortStudentsNaturally } from "../utils/sortUtils.js";
 
 // In-process lock to prevent overlapping executions (e.g. node-cron + GitHub Actions race)
 const activeJobs = new Set();
@@ -205,15 +206,32 @@ export function buildWeeklyUpsertOperation({
  */
 async function discoverActiveBatches() {
   const batchMap = new Map();
+  const excludedYears = new Set();
+
+  // Check AcademicBatch registry for archived / pending-deletion batches
+  if (mongoose.connection?.readyState === 1) {
+    try {
+      const { AcademicBatch } = await import("../models/Batch.js");
+      const meta = await AcademicBatch.find(
+        { $or: [{ archived: true }, { deletionStatus: "pending_deletion" }] },
+        { batchYear: 1 }
+      ).lean();
+      meta.forEach((b) => excludedYears.add(b.batchYear));
+    } catch {
+      // Non-fatal if metadata collection unavailable
+    }
+  }
 
   // Primary source: Main VCET database collections (source of truth for current roster)
   if (mongoose.connection?.readyState === 1 && mongoose.connection.db) {
     const mainCollections = await mongoose.connection.db.listCollections().toArray();
     for (const col of mainCollections) {
       if (/^\d{4}-\d{4}$/.test(col.name)) {
+        const startYear = parseInt(col.name.split("-")[0], 10);
+        if (excludedYears.has(startYear)) continue;
         const count = await mongoose.connection.db.collection(col.name).countDocuments();
         if (count > 0) {
-          batchMap.set(col.name, { name: col.name, startYear: parseInt(col.name.split("-")[0], 10) });
+          batchMap.set(col.name, { name: col.name, startYear });
         }
       }
     }
@@ -224,9 +242,11 @@ async function discoverActiveBatches() {
     const monthlyCollections = await monthlyDB.db.listCollections().toArray();
     for (const col of monthlyCollections) {
       if (/^\d{4}-\d{4}$/.test(col.name) && !batchMap.has(col.name)) {
+        const startYear = parseInt(col.name.split("-")[0], 10);
+        if (excludedYears.has(startYear)) continue;
         const count = await monthlyDB.db.collection(col.name).countDocuments();
         if (count > 0) {
-          batchMap.set(col.name, { name: col.name, startYear: parseInt(col.name.split("-")[0], 10) });
+          batchMap.set(col.name, { name: col.name, startYear });
         }
       }
     }
@@ -244,7 +264,7 @@ async function getAuthoritativeStudents(batchYear, className, MonthlyReport) {
 
   if (mongoose.connection?.readyState === 1) {
     const MainStudent = getStudentModel(Number(batchYear));
-    students = await MainStudent.find({ className }).sort({ rollNo: 1 }).lean();
+    students = sortStudentsNaturally(await MainStudent.find({ className }).lean());
   }
 
   if (students.length === 0) {
@@ -253,7 +273,7 @@ async function getAuthoritativeStudents(batchYear, className, MonthlyReport) {
     for (const d of allDocs) {
       if (!uniqueMap.has(d.rollNo)) uniqueMap.set(d.rollNo, d);
     }
-    students = Array.from(uniqueMap.values());
+    students = sortStudentsNaturally(Array.from(uniqueMap.values()));
   }
 
   return students;
@@ -399,7 +419,9 @@ export async function generateAndEmailMonthlySummary(
   { force = false, emailSender = sendMonthlyReportEmail, recipientOverride = null } = {}
 ) {
   const MonthlyReport = getMonthlyReportModel(Number(batchYear));
-  const reports = await MonthlyReport.find({ className, month }).sort({ rollNo: 1 }).lean();
+  const reports = sortStudentsNaturally(
+    await MonthlyReport.find({ className, month }).lean()
+  );
 
   if (reports.length === 0) {
     console.log(`⚠️ [Email] No reports found for Batch ${batchYear} Class ${className} in ${month}. Skipping.`);

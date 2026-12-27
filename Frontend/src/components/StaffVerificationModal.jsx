@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { motion as Motion } from "framer-motion";
 import { ShieldCheck, Users, X, Eye, EyeOff } from "lucide-react";
+import CustomSelect from "./CustomSelect";
 
 export default function StaffVerificationModal({
     isOpen,
@@ -15,6 +16,10 @@ export default function StaffVerificationModal({
 
     const handleSubmit = (e) => {
         e.preventDefault();
+        if (!selectedVerifier) {
+            setError("Please select a staff member");
+            return;
+        }
         onVerify(selectedVerifier, verifierPassword);
     };
 
@@ -25,9 +30,9 @@ export default function StaffVerificationModal({
             <Motion.div
                 initial={{ opacity: 0, scale: 0.9, y: 20 }}
                 animate={{ opacity: 1, scale: 1, y: 0 }}
-                className="w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-hidden"
+                className="w-full max-w-md bg-white rounded-3xl shadow-2xl overflow-visible"
             >
-                <div className="px-8 py-6 border-b border-gray-100 flex justify-between items-center bg-gray-50/50">
+                <div className="px-8 py-6 border-b border-gray-100 flex justify-between items-center bg-gray-50/50 rounded-t-3xl">
                     <div className="flex items-center gap-3">
                         <div className="bg-blue-100 p-2 rounded-xl">
                             <ShieldCheck size={24} className="text-blue-600" />
@@ -52,23 +57,22 @@ export default function StaffVerificationModal({
                             <Users size={16} className="mr-2 text-blue-500" />
                             Staff Name
                         </label>
-                        <select
-                            className="w-full appearance-none rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all cursor-pointer"
+                        <CustomSelect
                             value={selectedVerifier}
-                            onChange={(e) => setSelectedVerifier(e.target.value)}
-                            required
-                        >
-                            <option value="">Select Staff</option>
-                            <option value="Mr. G. Vinoth Chakkaravarthy">Mr. G. Vinoth Chakkaravarthy</option>
-                            <option value="Mr. G. BalamuraliKrishnan">Mr. G. BalamuraliKrishnan</option>
-                            <option value="Mrs. A. Benazir Begum">Mrs. A. Benazir Begum</option>
-                            <option value="Mrs. R. Pavithra">Mrs. R. Pavithra</option>
-                        </select>
-                        <div className="absolute right-4 bottom-3.5 pointer-events-none text-gray-400">
-                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" />
-                            </svg>
-                        </div>
+                            onChange={(val) => {
+                                setSelectedVerifier(val);
+                                if (error) setError("");
+                            }}
+                            placeholder="Select Staff"
+                            ariaLabel="Select Staff"
+                            accent="blue"
+                            options={[
+                                { value: "Mr. G. Vinoth Chakkaravarthy", label: "Mr. G. Vinoth Chakkaravarthy" },
+                                { value: "Mr. G. BalamuraliKrishnan", label: "Mr. G. BalamuraliKrishnan" },
+                                { value: "Mrs. A. Benazir Begum", label: "Mrs. A. Benazir Begum" },
+                                { value: "Mrs. R. Pavithra", label: "Mrs. R. Pavithra" },
+                            ]}
+                        />
                     </div>
 
                     <div className="relative group">

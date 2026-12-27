@@ -8,6 +8,7 @@ import {
 import { fetchLeetCodeStats } from "./reportService.js";
 import { acquireJobLock, releaseJobLock } from "./lockService.js";
 import { getISTDateParts } from "../utils/dateUtils.js";
+import { compareRollNoNatural } from "../utils/sortUtils.js";
 
 /**
  * Normalizes a LeetCode URL or raw username to lowercase trimmed username.
@@ -364,6 +365,7 @@ export function buildLeaderboard(members, baselines = [], latestSnapshots = [], 
 
     return {
       memberId: m._id,
+      rollNo: m.studentRef?.rollNo || null,
       displayName: m.displayName,
       leetcodeUsername: m.leetcodeUsername,
       leetcodeLink: m.leetcodeLink,
@@ -697,6 +699,7 @@ export function buildDailyComparisonReport({
 
     return {
       memberId: m._id,
+      rollNo: m.studentRef?.rollNo || null,
       displayName: m.displayName,
       leetcodeUsername: m.leetcodeUsername,
       leetcodeLink: m.leetcodeLink,
@@ -731,31 +734,29 @@ export function buildDailyComparisonReport({
     };
   });
 
-  // Sort by daily improvement descending (nulls at bottom), then lifetime total
-  rows.sort((a, b) => {
-    const ai = a.improvement.total;
-    const bi = b.improvement.total;
-    if (ai === null && bi === null) {
-      return (b.current?.total ?? -1) - (a.current?.total ?? -1) || a.displayName.localeCompare(b.displayName);
-    }
-    if (ai === null) return 1;
-    if (bi === null) return -1;
-    if (bi !== ai) return bi - ai;
-    return (b.current?.total ?? 0) - (a.current?.total ?? 0);
-  });
+  // Preserve natural ascending rollNo order (fallback: name) for report tables & Excel exports
+  const rowsByNaturalOrder = [...rows].sort((a, b) => compareRollNoNatural(a, b));
 
-  // Competition ranking for daily improvement (1, 1, 3)
+  // Competition ranking for daily improvement (1, 1, 3) computed independently of display order
+  const sortedForRank = [...rows]
+    .filter((r) => typeof r.improvement.total === "number")
+    .sort((a, b) => b.improvement.total - a.improvement.total);
+  const rankMap = new Map();
   let lastVal = null;
   let lastRank = 0;
-  const rankedRows = rows.map((r, idx) => {
+  sortedForRank.forEach((r, idx) => {
     const v = r.improvement.total;
-    if (v === null) return { rank: null, ...r };
     if (lastVal === null || v !== lastVal) {
       lastRank = idx + 1;
       lastVal = v;
     }
-    return { rank: lastRank, ...r };
+    rankMap.set(String(r.memberId), lastRank);
   });
+
+  const rankedRows = rowsByNaturalOrder.map((r) => ({
+    rank: rankMap.has(String(r.memberId)) ? rankMap.get(String(r.memberId)) : null,
+    ...r,
+  }));
 
   const availableMonths = Array.from(new Set(availableDates.map((d) => d.slice(0, 7)))).sort((a, b) =>
     b.localeCompare(a)

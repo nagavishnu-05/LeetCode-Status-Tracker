@@ -3,6 +3,7 @@ import { motion as Motion } from "framer-motion";
 import { Calendar, Download, X, RefreshCw, ExternalLink } from "lucide-react";
 import api from "../../api";
 import { classifyPlacementApiError } from "../../utils/apiErrors";
+import CustomSelect from "../CustomSelect";
 
 function formatDDMMYYYY(dateKey) {
   if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return dateKey || "N/A";
@@ -100,12 +101,12 @@ export default function PlacementDailyReportModal({
   const hasComparable = (totals.comparableCount ?? 0) > 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-md p-2 sm:p-4">
       <Motion.div
         initial={{ opacity: 0, y: 18, scale: 0.97 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.22 }}
-        className="w-full max-w-7xl bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
+        className="w-full max-w-[96vw] bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]"
       >
         {/* Header */}
         <div className="px-6 sm:px-8 py-5 border-b border-gray-100 bg-gray-50/70 flex flex-wrap items-center justify-between gap-3">
@@ -150,19 +151,15 @@ export default function PlacementDailyReportModal({
               <Calendar size={16} className="mr-2 text-purple-500" />
               Report Date
             </label>
-            <select
+            <CustomSelect
               value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="w-full rounded-2xl border-2 border-gray-100 bg-gray-50 px-4 py-3 text-sm font-semibold text-gray-900 focus:border-purple-500 focus:bg-white focus:outline-none"
-            >
-              {availableDates.length === 0 ? (
-                <option value="">No reports available</option>
-              ) : (
-                availableDates.map((d) => (
-                  <option key={d} value={d}>{formatDDMMYYYY(d)}</option>
-                ))
-              )}
-            </select>
+              onChange={(val) => setSelectedDate(val)}
+              placeholder={availableDates.length === 0 ? "No reports available" : "Select Report Date"}
+              ariaLabel="Report Date"
+              accent="purple"
+              disabled={availableDates.length === 0}
+              options={availableDates.map((d) => ({ value: d, label: formatDDMMYYYY(d) }))}
+            />
           </div>
 
           {loading ? (

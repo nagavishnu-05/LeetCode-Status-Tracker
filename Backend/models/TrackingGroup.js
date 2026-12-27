@@ -22,14 +22,24 @@ const trackingGroupSchema = new mongoose.Schema(
       frequency: {
         type: String,
         enum: ["manual", "daily", "weekly", "monthly"],
-        default: "manual",
+        default: "daily",
       },
       timezone: { type: String, default: "Asia/Kolkata" },
+      captureTimeIST: { type: String, default: "16:00" }, // Fixed 4:00 PM IST
+      emailTimeIST: { type: String, default: "16:15" },   // Fixed 4:15 PM IST
       dayOfWeek: { type: Number, min: 0, max: 6, default: null },
       dayOfMonth: { type: Number, min: 1, max: 28, default: null },
-      hourIST: { type: Number, min: 0, max: 23, default: 18 },
-      enabled: { type: Boolean, default: false }, // Do not activate prod scheduling until approved
+      hourIST: { type: Number, min: 0, max: 23, default: 16 },
+      enabled: { type: Boolean, default: true },
     },
+    emailAutomation: {
+      // New companies MUST stay disabled until explicitly enabled by an admin
+      enabled: { type: Boolean, default: false },
+      recipients: { type: [String], default: [] },
+      pausedAt: { type: Date, default: null },
+      updatedAt: { type: Date, default: null },
+    },
+    archived: { type: Boolean, default: false },
     active: { type: Boolean, default: true },
   },
   { timestamps: true, versionKey: false }

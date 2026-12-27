@@ -10,10 +10,26 @@ import { getEmailDeliveryModel } from "../models/AutomationLog.js";
 import { monthlyDB } from "../config/db.js";
 
 /**
- * Resolves cohort-specific recipients ONLY from HCL_REPORT_RECIPIENT (never falls back to academic REPORT_RECIPIENT).
+ * Resolves cohort-specific recipients.
+ * Priority:
+ * 1. Explicit recipientOverride (testing/manual)
+ * 2. Company-specific group.emailAutomation.recipients configured via Admin Panel
+ * 3. For HCL: HCL_REPORT_RECIPIENT env var fallback (preserves bmk@vcet.ac.in)
+ * Never falls back to academic REPORT_RECIPIENT.
  */
-export function resolveGroupRecipients(slug, recipientOverride = null) {
+export function resolveGroupRecipients(groupOrSlug, recipientOverride = null) {
   if (recipientOverride) return parseRecipients(recipientOverride);
+
+  const isObj = groupOrSlug && typeof groupOrSlug === "object";
+  const slug = isObj ? groupOrSlug.slug : groupOrSlug;
+  const configured = isObj ? groupOrSlug.emailAutomation?.recipients : null;
+
+  if (Array.isArray(configured) && configured.length > 0) {
+    return configured.map((r) => String(r).trim()).filter(Boolean);
+  }
+  if (typeof configured === "string" && configured.trim()) {
+    return parseRecipients(configured);
+  }
   if (String(slug || "").toLowerCase().startsWith("hcl")) {
     return parseRecipients(process.env.HCL_REPORT_RECIPIENT || "");
   }
@@ -105,9 +121,9 @@ export async function sendGroupReportEmail({
     };
   }
 
-  const recipients = resolveGroupRecipients(group?.slug, recipientOverride);
+  const recipients = resolveGroupRecipients(group, recipientOverride);
   if (recipients.length === 0) {
-    throw new Error(`No independent recipient configured for cohort "${group?.slug}". Set HCL_REPORT_RECIPIENT.`);
+    throw new Error(`No independent recipient configured for cohort "${group?.slug}". Set recipient in Admin Panel or HCL_REPORT_RECIPIENT.`);
   }
   const recipientKey = recipients.join(", ");
 
