@@ -1,14 +1,10 @@
 name: Placement Daily Reporting (4:00 PM / 4:15 PM IST)
 
 # Isolated from academic monthly-reports.yml.
-# Fixed daily schedule (Asia/Kolkata):
-#   - 4:00 PM IST (10:30 UTC): Capture & store daily snapshots for all enabled placement companies.
-#   - 4:15 PM IST (10:45 UTC): Generate Excel & email ONLY from stored 4:00 PM snapshots.
+# Native GitHub cron schedule removed — triggered externally via cron-job.org:
+#   - 4:00 PM IST (10:30 UTC): POST /api/groups/scheduled/capture
+#   - 4:15 PM IST (10:45 UTC): POST /api/groups/scheduled/email (stored snapshots only)
 on:
-  schedule:
-    - cron: '30 10 * * *'   # 4:00 PM IST — Capture daily snapshots
-    - cron: '45 10 * * *'   # 4:15 PM IST — Send emails from stored snapshots
-
   workflow_dispatch:
     inputs:
       action:

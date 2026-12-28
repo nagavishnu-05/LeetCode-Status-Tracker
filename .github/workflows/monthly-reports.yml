@@ -1,18 +1,9 @@
 name: Monthly Report Generation
 
+# Native GitHub cron schedule removed — triggered externally via cron-job.org:
+#   - 6:00 PM IST (12:30 UTC) on 4th, 11th, 18th, 25th, and 2nd: POST /api/admin/trigger-report (type: "stats")
+#   - 7:00 PM IST (13:30 UTC) on 2nd: POST /api/admin/trigger-report (type: "email")
 on:
-  schedule:
-    # Weekly/Monthly Stats Collection — 6:00 PM IST (12:30 PM UTC)
-    - cron: '30 12 4 * *'   # Week 1 (4th)
-    - cron: '30 12 11 * *'  # Week 2 (11th)
-    - cron: '30 12 18 * *'  # Week 3 (18th)
-    - cron: '30 12 25 * *'  # Week 4 (25th)
-    - cron: '30 12 2 * *'   # Week 5 (2nd) — closes previous month
-
-    # Monthly Email Delivery — 7:00 PM IST (1:30 PM UTC) on 2nd
-    # Runs 60 minutes after Week 5 stats collection to avoid race conditions
-    - cron: '30 13 2 * *'
-
   # Allow manual trigger for recovery or controlled testing
   workflow_dispatch:
     inputs:
